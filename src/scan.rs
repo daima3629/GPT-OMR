@@ -7,10 +7,150 @@ use serde::Serialize;
 #[derive(Serialize)]
 pub struct Layout {
     pub page: u32,
-    width: usize,
-    height: usize,
+    pub rotation: i64,
+    pub width: usize,
+    pub height: usize,
     staves: Vec<Row>,
+    pub systems: Vec<System>,
     pairs: Vec<Pair>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct System {
+    pub first_staff: usize,
+    pub last_staff: usize,
+    pub bar_ends: Vec<usize>,
+}
+
+// Find vertical strokes between adjacent staves. Allow a pixel of skew
+// either way and disregard the outermost scan borders.
+fn strokes(pixels: &[u8], width: usize, a: &Row, b: &Row) -> Vec<usize> {
+    let top = a.mid as usize;
+    let bottom = b.mid as usize;
+    let mut coverage = vec![0usize; width];
+    for row in pixels[top * width..bottom * width].chunks_exact(width) {
+        for (v, window) in coverage[1..].iter_mut().zip(row.windows(3)) {
+            *v += usize::from(window[1] < 172 || window[0] < 172 || window[2] < 172);
+        }
+    }
+    let margin = (width * 3 / 100).max(1);
+    let mut found = vec![];
+    let mut prev = None;
+    for (x, &hits) in coverage
+        .iter()
+        .enumerate()
+        .take(width - margin)
+        .skip(margin)
+    {
+        if hits * 100 > 86 * (bottom - top) {
+            if prev.is_none_or(|p| x > p + 4) {
+                found.push(x);
+            }
+            prev = Some(x);
+        }
+    }
+    found
+}
+
+fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
+    let mut groups = vec![];
+    let mut first = 0;
+    let mut ends = vec![];
+    for (i, pair) in rows.windows(2).enumerate() {
+        let lines = strokes(pixels, width, &pair[0], &pair[1]);
+        let left = lines.first().copied().filter(|&x| x < width / 3);
+        if let Some(x) = left {
+            // A grand staff usually has a full-height bar at every measure.
+            // Ignore the brace/bracket near the system bar and merge doubles.
+            let gap = pair[0].gap.max(pair[1].gap);
+            let mut bars = vec![];
+            let mut last = x;
+            for pos in lines {
+                if (pos - x) as f64 > 5. * gap && (pos - last) as f64 > 1.5 * gap {
+                    bars.push(pos);
+                    last = pos;
+                }
+            }
+            if bars.len() >= ends.len() {
+                ends = bars;
+            }
+        } else {
+            groups.push(System {
+                first_staff: first + 1,
+                last_staff: i + 1,
+                bar_ends: std::mem::take(&mut ends),
+            });
+            first = i + 1;
+        }
+    }
+    if first < rows.len() {
+        groups.push(System {
+            first_staff: first + 1,
+            last_staff: rows.len(),
+            bar_ends: ends,
+        });
+    }
+    for group in &mut groups {
+        // A stem or an ink streak between piano staves is not enough:
+        // check for aligned barlines on the upper staves, too.
+        let staves = &rows[group.first_staff - 1..group.last_staff];
+        if staves.len() >= 4 {
+            let upper = &staves[..staves.len() - 2];
+            group.bar_ends.retain(|&x| {
+                let votes = upper
+                    .iter()
+                    .filter(|r| {
+                        let radius = (1.5 * r.gap).ceil() as usize;
+                        let y0 = (r.mid - 1.8 * r.gap).max(0.) as usize;
+                        let y1 = ((r.mid + 1.8 * r.gap) as usize).min(pixels.len() / width);
+                        (x.saturating_sub(radius)..(x + radius + 1).min(width)).any(|col| {
+                            let hits = (y0..y1).filter(|y| pixels[y * width + col] < 172).count();
+                            hits * 4 >= (y1 - y0) * 3
+                        })
+                    })
+                    .count();
+                (votes * 2 > upper.len() || (upper.len() == 2 && votes == 1))
+                    && x < width * 95 / 100
+            });
+        }
+    }
+    groups
+}
+impl Layout {
+    /// Keep seven staff spaces above and below the outer staves. Preserve
+    /// the whole page whenever detection is too sparse to trust the bounds.
+    pub fn region(&self, original: Option<(f64, f64)>) -> Result<(f64, f64, f64, f64)> {
+        ensure!(
+            !self.staves.is_empty(),
+            "Page {}: no staves detected",
+            self.page
+        );
+        let space = median(self.staves.iter().map(|s| s.gap).collect());
+        let mut top = 0.0;
+        let mut bottom = self.height as f64;
+        if self.staves[0].mid > 0.35 * self.height as f64
+            && self.staves.iter().all(|s| s.strips.len() >= 6)
+        {
+            top = (self.staves[0].mid - 7. * space).max(0.);
+            bottom = bottom.min(self.staves.last().unwrap().mid + 7. * space);
+        }
+        // Preserve the native resolution when the staff spacing is legible.
+        if let Some((w, h)) = original {
+            let scale = h / self.height as f64;
+            if (13.0..=24.0).contains(&(space * scale * 300. / 72.))
+                && (w / self.width as f64 / scale - 1.).abs() < 0.1
+            {
+                return Ok((w, h, top * scale, bottom * scale));
+            }
+        }
+        let factor = 17. * 72. / (300. * space);
+        Ok((
+            self.width as f64 * factor,
+            self.height as f64 * factor,
+            top * factor,
+            bottom * factor,
+        ))
+    }
 }
 #[derive(Serialize)]
 struct Row {
@@ -137,22 +277,69 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
     }
     Layout {
         page,
+        rotation: 0,
         width,
         height: image.len() / width,
+        systems: systems(image, width, &staves),
         staves,
         pairs,
     }
 }
 
+// Image metadata such as /Height can be an indirect PDF object. Only the
+// encoded stream is needed here. Read dimensions from the JPEG header.
+pub fn jpeg(doc: &Document, id: ObjectId) -> Result<&[u8]> {
+    let (direct, inherited) = doc.get_page_resources(id)?;
+    let resources = match direct {
+        Some(dict) => dict,
+        None => doc.get_dictionary(*inherited.first().context("Missing page resources")?)?,
+    };
+    let objects = resources
+        .get_deref(b"XObject", doc)
+        .context("No supported music font or scanned image on page")?
+        .as_dict()?;
+    let mut found = None;
+    for (_, value) in objects.iter() {
+        let stream = doc.dereference(value)?.1.as_stream()?;
+        if stream.dict.get_deref(b"Subtype", doc)?.as_name()? != b"Image" {
+            continue;
+        }
+        ensure!(
+            found.is_none(),
+            "Multiple images on one page. Expected a single full-page JPEG."
+        );
+        found = Some(stream.content.as_slice());
+    }
+    let bytes = found.context("No scanned image found on page")?;
+    ensure!(
+        bytes.starts_with(&[0xff, 0xd8]),
+        "Unsupported image encoding. Expected a JPEG scan."
+    );
+    Ok(bytes)
+}
+
 pub fn inspect(doc: &Document, id: ObjectId, page: u32) -> Result<Layout> {
-    let images = doc
-        .get_page_images(id)
-        .context("Expected a Chaconne score or a single scanned JPEG")?;
-    ensure!(images.len() == 1, "Expected one JPEG per scanned page");
-    let mut decoder = Decoder::new(images[0].content);
+    let mut dict = doc.get_dictionary(id)?;
+    let mut rotation = 0;
+    for _ in 0..64 {
+        if dict.has(b"Rotate") {
+            rotation = dict.get_deref(b"Rotate", doc)?.as_i64()?.rem_euclid(360);
+            break;
+        }
+        if !dict.has(b"Parent") {
+            break;
+        }
+        dict = dict.get_deref(b"Parent", doc)?.as_dict()?;
+    }
+    ensure!(rotation % 90 == 0, "Invalid PDF rotation");
+    let mut decoder = Decoder::new(jpeg(doc, id)?);
     decoder.set_max_decoding_buffer_size(128 * 1024 * 1024);
     // The decoder stops when either dimension reaches the requested size.
-    let (width, height) = decoder.scale(1100, u16::MAX)?;
+    let (width, height) = if rotation % 180 == 0 {
+        decoder.scale(1100, u16::MAX)?
+    } else {
+        decoder.scale(u16::MAX, 1100)?
+    };
     let pixels = decoder.decode()?;
     let gray = match decoder.info().context("Missing JPEG header")?.pixel_format {
         PixelFormat::L8 => pixels,
@@ -168,7 +355,34 @@ pub fn inspect(doc: &Document, id: ObjectId, page: u32) -> Result<Layout> {
         width >= 16 && gray.len() == width as usize * height as usize,
         "Unsupported image size"
     );
-    Ok(layout(page, &gray, width as usize))
+    let (pixels, width) = rotate(gray, width as usize, rotation);
+    let mut result = layout(page, &pixels, width);
+    result.rotation = rotation;
+    Ok(result)
+}
+
+fn rotate(mut pixels: Vec<u8>, width: usize, rotation: i64) -> (Vec<u8>, usize) {
+    match rotation {
+        0 => (pixels, width),
+        180 => {
+            pixels.reverse();
+            (pixels, width)
+        }
+        _ => {
+            let height = pixels.len() / width;
+            let mut result = vec![0; pixels.len()];
+            for (i, &p) in pixels.iter().enumerate() {
+                let (x, y) = (i % width, i / width);
+                let target = if rotation == 90 {
+                    x * height + height - 1 - y
+                } else {
+                    (width - 1 - x) * height + y
+                };
+                result[target] = p;
+            }
+            (result, height)
+        }
+    }
 }
 
 #[cfg(test)]

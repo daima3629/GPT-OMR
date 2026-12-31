@@ -1,3 +1,5 @@
+mod audit;
+mod backend;
 mod compare;
 mod layout;
 mod musicxml;
@@ -15,7 +17,7 @@ use std::{fs, path::PathBuf};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Read Chaconne PDF scores or locate staves in JPEG scans"
+    about = "Read Chaconne scores, analyze JPEG scans or transcribe with local Audiveris"
 )]
 struct Args {
     /// Input PDF, or predicted MusicXML when using --reference.
@@ -23,6 +25,12 @@ struct Args {
     /// Compare the input MusicXML against a reference MusicXML.
     #[arg(long, conflicts_with_all=["start", "end", "out"])]
     reference: Option<PathBuf>,
+    /// Run a local Audiveris executable or macOS .app on scan pages.
+    #[arg(long, conflicts_with = "reference", value_name = "EXECUTABLE")]
+    audiveris: Option<PathBuf>,
+    /// Supply an initial time signature for scans, e.g. 12/8.
+    #[arg(long, requires="audiveris",value_parser=audit::meter)]
+    meter: Option<(u32, u32)>,
     /// First PDF page, counted from 1.
     #[arg(long, default_value_t = 1)]
     start: u32,
@@ -90,7 +98,13 @@ fn main() -> Result<()> {
             &path,
             serde_json::to_vec_pretty(&json!({"status":"layout-only","pages":scans}))?,
         )?;
-        println!("Scan layout only (no note recognition): {}", path.display());
+        if let Some(program) = args.audiveris {
+            return backend::transcribe(&program, &doc, &scans, &args.out.join(name), args.meter);
+        }
+        println!(
+            "Scan layout only: {}. To transcribe, add --audiveris <EXECUTABLE>.",
+            path.display()
+        );
         return Ok(());
     }
     rhythm::connect_ties(&mut measures);

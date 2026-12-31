@@ -15,6 +15,7 @@
 *.jpg
 *.draft.json
 *.layout.json
+*.audiveris.log
 *.comparison.json
 .env
 .env.*
