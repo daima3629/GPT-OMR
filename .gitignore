@@ -16,6 +16,7 @@
 *.draft.json
 *.layout.json
 *.audiveris.log
+*.repairs.json
 *.comparison.json
 .env
 .env.*

@@ -19,8 +19,8 @@ jobs:
             platform: linux-x86_64
           - os: windows-2025
             platform: windows-x86_64
-          - os: macos-latest
-            platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-universal
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -30,14 +30,20 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - name: Verify Apple Silicon target
-        if: runner.os == 'macOS'
-        run: |
-          rustc +stable -vV | grep -Fx 'host: aarch64-apple-darwin'
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --all-targets --locked -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable build --release --locked
+      - name: Assemble and verify both macOS architectures
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add --toolchain stable aarch64-apple-darwin
+          cargo +stable build --release --locked --target aarch64-apple-darwin
+          lipo -create target/release/gpt-omr target/aarch64-apple-darwin/release/gpt-omr -output target/universal
+          lipo -verify_arch x86_64 arm64 target/universal
+          codesign --force --sign - target/universal
+          codesign --verify --strict target/universal
+          mv target/universal target/release/gpt-omr
       - name: Package Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
@@ -85,6 +91,6 @@ jobs:
           cd dist
           unzip -t gpt-omr-windows-x86_64.zip
           tar -tzf gpt-omr-linux-x86_64.tar.gz
-          tar -tzf gpt-omr-macos-arm64.tar.gz
+          tar -tzf gpt-omr-macos-universal.tar.gz
           sha256sum *.zip *.tar.gz > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes *.zip *.tar.gz SHA256SUMS

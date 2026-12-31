@@ -5,6 +5,7 @@ mod layout;
 mod musicxml;
 mod pdf;
 mod recognition;
+mod repair;
 mod rhythm;
 mod scan;
 
@@ -22,6 +23,9 @@ use std::{fs, path::PathBuf};
 struct Args {
     /// Input PDF, or predicted MusicXML when using --reference.
     input: PathBuf,
+    /// Repair unambiguous measure rests and overlapping voices in a MusicXML draft.
+    #[arg(long, conflicts_with_all=["start","end","out","reference","audiveris","meter"])]
+    repair: bool,
     /// Compare the input MusicXML against a reference MusicXML.
     #[arg(long, conflicts_with_all=["start", "end", "out"])]
     reference: Option<PathBuf>,
@@ -43,6 +47,9 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.repair {
+        return repair::run(&args.input);
+    }
     if let Some(reference) = args.reference {
         return compare::run(&reference, &args.input);
     }
