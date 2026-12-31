@@ -15,6 +15,7 @@
 *.jpg
 *.draft.json
 *.layout.json
+*.comparison.json
 .env
 .env.*
 .DS_Store

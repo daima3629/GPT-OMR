@@ -1,3 +1,4 @@
+mod compare;
 mod layout;
 mod musicxml;
 mod pdf;
@@ -17,7 +18,11 @@ use std::{fs, path::PathBuf};
     about = "Read Chaconne PDF scores or locate staves in JPEG scans"
 )]
 struct Args {
-    pdf: PathBuf,
+    /// Input PDF, or predicted MusicXML when using --reference.
+    input: PathBuf,
+    /// Compare the input MusicXML against a reference MusicXML.
+    #[arg(long, conflicts_with_all=["start", "end", "out"])]
+    reference: Option<PathBuf>,
     /// First PDF page, counted from 1.
     #[arg(long, default_value_t = 1)]
     start: u32,
@@ -30,7 +35,11 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let doc = Document::load(&args.pdf).context("Cannot read PDF")?;
+    if let Some(reference) = args.reference {
+        return compare::run(&reference, &args.input);
+    }
+    let begin = std::time::Instant::now();
+    let doc = Document::load(&args.input).context("Cannot read PDF")?;
     let pages = doc.get_pages();
     let end = args.end.unwrap_or(pages.len() as u32);
     ensure!(
@@ -66,7 +75,7 @@ fn main() -> Result<()> {
         "Mixed PDF formats: select a uniform page range"
     );
     let mut name = args
-        .pdf
+        .input
         .file_stem()
         .context("Missing PDF name")?
         .to_string_lossy()
@@ -104,7 +113,7 @@ fn main() -> Result<()> {
             "meter":m.meter,"fifths":m.fifths,"staves":staves,"warnings":m.warnings})
         })
         .collect();
-    let summary = json!({"pages":end-args.start+1,"systems":systems,"measures":measures.len(),"notes":notes,
+    let summary = json!({"pages":end-args.start+1,"seconds":begin.elapsed().as_secs_f64(),"systems":systems,"measures":measures.len(),"notes":notes,
         "flagged_measures":measures.iter().filter(|m|!m.warnings.is_empty()).count()});
     let path = args.out.join(format!("{name}.draft.musicxml"));
     let report = json!({"status":"draft","summary":summary,"measures":details});

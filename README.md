@@ -38,6 +38,16 @@ Linux x64、macOS Apple Silicon
 - MusicXMLはMuseScoreなどで開けます。対応するJSONの `measures` に元のページ、段、小節の左右の座標、確認事項（`warnings`）を記録します。警告のない小節にも誤認識が残る場合があります。
 - スキャンの座標は縮小したJPEGの左上を原点とするピクセル値です。`mid` は第3線の高さ、`gap` は線間隔です。`pairs` の番号はページの上から1始まりです。
 
+## 正解譜との比較
+
+正解譜と変換結果を、非圧縮のパート別MusicXML（score-partwise）で用意します。MuseScoreではMusicXMLの非圧縮形式を選んでエクスポートしてください。
+
+```powershell
+.\gpt-omr.exe "result/楽譜.draft.musicxml" --reference "正解譜.musicxml"
+```
+
+変換結果と同じフォルダーに `*.comparison.json` を保存します。同名パートと小節の出現順で対応づけるため、パート名は両方の楽譜でそろえ、重複を避けてください。音高（異名同音を区別）、音価、開始位置、所属五線の順に条件を加え、一致音数を集計します。重複する音も個別に数えます。休符、タイ、声部番号、歌詞、レイアウトは採点対象外です。
+
 ## 開発と配布
 
 Rust stable と Cargo を使用します。
