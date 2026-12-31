@@ -1,0 +1,118 @@
+mod layout;
+mod musicxml;
+mod pdf;
+mod recognition;
+mod rhythm;
+mod scan;
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use lopdf::Document;
+use serde_json::json;
+use std::{fs, path::PathBuf};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Read Chaconne PDF scores or locate staves in JPEG scans"
+)]
+struct Args {
+    pdf: PathBuf,
+    /// First PDF page, counted from 1.
+    #[arg(long, default_value_t = 1)]
+    start: u32,
+    /// Last PDF page, inclusive.
+    #[arg(long)]
+    end: Option<u32>,
+    #[arg(long, default_value = "output/local-omr")]
+    out: PathBuf,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let doc = Document::load(&args.pdf).context("Cannot read PDF")?;
+    let pages = doc.get_pages();
+    let end = args.end.unwrap_or(pages.len() as u32);
+    ensure!(
+        args.start >= 1 && args.start <= end && end <= pages.len() as u32,
+        "Invalid PDF page range"
+    );
+    let mut measures = vec![];
+    let mut scans = vec![];
+    let mut state = recognition::State::default();
+    let mut systems = 0;
+    for (&number, &id) in pages.range(args.start..=end) {
+        if let Some(page) = pdf::extract(&doc, id)? {
+            for (i, system) in layout::systems(&page)
+                .with_context(|| format!("Page {number}"))?
+                .into_iter()
+                .enumerate()
+            {
+                measures.extend(recognition::recognize(
+                    &page,
+                    number,
+                    i + 1,
+                    system,
+                    &mut state,
+                )?);
+                systems += 1;
+            }
+        } else {
+            scans.push(scan::inspect(&doc, id, number).with_context(|| format!("Page {number}"))?);
+        }
+    }
+    ensure!(
+        scans.is_empty() || measures.is_empty(),
+        "Mixed PDF formats: select a uniform page range"
+    );
+    let mut name = args
+        .pdf
+        .file_stem()
+        .context("Missing PDF name")?
+        .to_string_lossy()
+        .into_owned();
+    if args.start != 1 || args.end.is_some() || !scans.is_empty() {
+        name.push_str(&format!("-p{}-{end}", args.start))
+    }
+    fs::create_dir_all(&args.out)?;
+    if !scans.is_empty() {
+        let path = args.out.join(format!("{name}.layout.json"));
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(&json!({"status":"layout-only","pages":scans}))?,
+        )?;
+        println!("Scan layout only (no note recognition): {}", path.display());
+        return Ok(());
+    }
+    rhythm::connect_ties(&mut measures);
+    let notes = measures
+        .iter()
+        .flat_map(|m| &m.events)
+        .filter(|e| e.pitch.is_some())
+        .count();
+    ensure!(notes > 0, "No supported pitched notes found");
+    let details: Vec<_> = measures
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let staves: Vec<_> = m
+                .rows
+                .iter()
+                .map(|r| format!("{} {}", layout::NAMES[r.part], r.sub))
+                .collect();
+            json!({"page":m.page,"system":m.system,"measure":i+1,"x_points":[m.left,m.right],
+            "meter":m.meter,"fifths":m.fifths,"staves":staves,"warnings":m.warnings})
+        })
+        .collect();
+    let summary = json!({"pages":end-args.start+1,"systems":systems,"measures":measures.len(),"notes":notes,
+        "flagged_measures":measures.iter().filter(|m|!m.warnings.is_empty()).count()});
+    let path = args.out.join(format!("{name}.draft.musicxml"));
+    let report = json!({"status":"draft","summary":summary,"measures":details});
+    fs::write(
+        path.with_extension("json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    fs::write(&path, musicxml::export(&measures))?;
+    println!("{} {summary}", path.display());
+    Ok(())
+}
