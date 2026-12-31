@@ -40,7 +40,25 @@ fn quarters(ticks: i64, divisions: i64) -> String {
     }
 }
 
+pub fn range(text: &str) -> Result<(usize, usize)> {
+    let (a, b) = text
+        .split_once('-')
+        .context("Expected a range such as 14-18")?;
+    let pair = (a.parse()?, b.parse()?);
+    ensure!(pair.0 > 0 && pair.1 >= pair.0, "Invalid measure range");
+    Ok(pair)
+}
+
+#[cfg(test)]
 fn parse(source: &str) -> Result<Score> {
+    Ok(read_score(source, None, None)?.0)
+}
+
+fn read_score(
+    source: &str,
+    order: Option<&[String]>,
+    selection: Option<(usize, usize)>,
+) -> Result<(Score, Vec<String>)> {
     // MuseScore adds an external MusicXML DTD declaration. Skip just that
     // declaration without loading resources or enabling entity expansion.
     let cleaned;
@@ -72,17 +90,46 @@ fn parse(source: &str) -> Result<Score> {
     }
     let mut score = Score::new();
     let mut seen = BTreeSet::new();
-    for part in root.children().filter(|n| n.has_tag_name("part")) {
-        let name = *names
+    let mut labels = vec![];
+    for (position, part) in root
+        .children()
+        .filter(|n| n.has_tag_name("part"))
+        .enumerate()
+    {
+        let source_name = *names
             .get(part.attribute("id").context("Missing part ID")?)
             .context("Unknown part")?;
-        ensure!(seen.insert(name), "Duplicate part name: {name}");
+        let name = match order {
+            Some(labels) => labels
+                .get(position)
+                .context("More parts than reference")?
+                .as_str(),
+            None => source_name,
+        };
+        ensure!(
+            seen.insert(name),
+            "Duplicate part name: {name}. For a matching part order, use --by-order."
+        );
+        labels.push(name.to_string());
+        if let Some((_, last)) = selection {
+            ensure!(
+                part.children()
+                    .filter(|n| n.has_tag_name("measure"))
+                    .count()
+                    >= last,
+                "Excerpt outside reference part {name}"
+            );
+        }
         let mut divisions = 1i64;
         for (index, measure) in part
             .children()
             .filter(|n| n.has_tag_name("measure"))
             .enumerate()
         {
+            let number = index + 1;
+            if selection.is_some_and(|(_, b)| number > b) {
+                break;
+            }
             let mut cursor = 0i64;
             let mut onset = 0;
             for item in measure.children().filter(Node::is_element) {
@@ -109,10 +156,14 @@ fn parse(source: &str) -> Result<Score> {
                         .context("Invalid position")?;
                 }
                 if let Some(pitch) = item.children().find(|n| n.has_tag_name("pitch")) {
+                    let first = selection.map_or(1, |pair| pair.0);
+                    if number < first {
+                        continue;
+                    }
                     let alter = text(pitch, "alter").unwrap_or("0").parse::<f64>()?;
                     ensure!(alter.is_finite(), "Invalid accidental");
                     score
-                        .entry((name.to_string(), index + 1))
+                        .entry((name.to_string(), number - first + 1))
                         .or_default()
                         .push(Note {
                             step: text(pitch, "step").context("Missing step")?.parse()?,
@@ -127,7 +178,11 @@ fn parse(source: &str) -> Result<Score> {
         }
     }
     ensure!(!seen.is_empty(), "Missing MusicXML parts");
-    Ok(score)
+    ensure!(
+        order.is_none_or(|o| o.len() == labels.len()),
+        "Fewer parts than reference"
+    );
+    Ok((score, labels))
 }
 
 #[derive(Default, Serialize)]
@@ -215,14 +270,30 @@ fn compare(reference: &Score, predicted: &Score) -> serde_json::Value {
             differences.push(diff);
         }
     }
-    json!({"total":total,"parts":parts,"differences":differences})
+    let ratio = |a: usize, b: usize| (b > 0).then(|| a as f64 / b as f64);
+    json!({"total":total,"parts":parts,"differences":differences,"metrics":{
+        "precision":ratio(total.with_staff,total.predicted),
+        "recall":ratio(total.with_staff,total.reference),
+        "f1":ratio(2*total.with_staff,total.reference+total.predicted)}})
 }
 
-pub fn run(reference: &Path, predicted: &Path) -> Result<()> {
-    let read = |path: &Path| {
-        parse(&fs::read_to_string(path)?).with_context(|| format!("Parsing {}", path.display()))
-    };
-    let result = compare(&read(reference)?, &read(predicted)?);
+pub fn run(
+    reference: &Path,
+    predicted: &Path,
+    by_order: bool,
+    selection: Option<(usize, usize)>,
+) -> Result<()> {
+    let (expected, names) = read_score(&fs::read_to_string(reference)?, None, selection)
+        .context("Parsing reference")?;
+    let (actual, _) = read_score(
+        &fs::read_to_string(predicted)?,
+        by_order.then_some(names.as_slice()),
+        None,
+    )
+    .context("Parsing prediction")?;
+    let mut result = compare(&expected, &actual);
+    result["by_order"] = json!(by_order);
+    result["reference_measures"] = json!(selection);
     let output = predicted.with_extension("comparison.json");
     ensure!(
         output != reference && output != predicted,

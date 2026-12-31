@@ -10,7 +10,7 @@ pub struct Layout {
     pub rotation: i64,
     pub width: usize,
     pub height: usize,
-    staves: Vec<Row>,
+    pub staves: Vec<Row>,
     pub systems: Vec<System>,
     pairs: Vec<Pair>,
 }
@@ -153,10 +153,14 @@ impl Layout {
     }
 }
 #[derive(Serialize)]
-struct Row {
-    mid: f64,
-    gap: f64,
+pub struct Row {
+    pub mid: f64,
+    pub gap: f64,
     strips: Vec<usize>,
+    #[serde(skip)]
+    pub centers: Vec<(f64, f64)>,
+    pub treble_clef: bool,
+    pub whole_heads: Vec<crate::heads::Head>,
 }
 #[derive(Serialize)]
 struct Pair {
@@ -257,7 +261,19 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
         }
         let mut strips: Vec<_> = group.iter().map(|c| c.strip).collect();
         strips.sort_unstable();
-        staves.push(Row { mid, gap, strips });
+        let mut centers: Vec<_> = group
+            .iter()
+            .map(|c| ((c.strip as f64 + 0.5) * width as f64 / 16., c.mid))
+            .collect();
+        centers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        staves.push(Row {
+            mid,
+            gap,
+            strips,
+            centers,
+            treble_clef: false,
+            whole_heads: vec![],
+        });
     }
     staves.sort_by(|a, b| a.mid.total_cmp(&b.mid));
     let mut pairs = vec![];
@@ -332,13 +348,30 @@ pub fn inspect(doc: &Document, id: ObjectId, page: u32) -> Result<Layout> {
         dict = dict.get_deref(b"Parent", doc)?.as_dict()?;
     }
     ensure!(rotation % 90 == 0, "Invalid PDF rotation");
-    let mut decoder = Decoder::new(jpeg(doc, id)?);
+    let bytes = jpeg(doc, id)?;
+    let (pixels, width) = decode(bytes, rotation, 1100)?;
+    let mut result = layout(page, &pixels, width);
+    result.rotation = rotation;
+    if !result.staves.is_empty() {
+        if width >= 1100
+            && let Ok((high, detail_width)) = decode(bytes, rotation, 2200)
+        {
+            crate::heads::detect(&mut result, &high, detail_width);
+        } else {
+            crate::heads::detect(&mut result, &pixels, width);
+        }
+    }
+    Ok(result)
+}
+
+fn decode(bytes: &[u8], rotation: i64, target: u16) -> Result<(Vec<u8>, usize)> {
+    let mut decoder = Decoder::new(bytes);
     decoder.set_max_decoding_buffer_size(128 * 1024 * 1024);
     // The decoder stops when either dimension reaches the requested size.
     let (width, height) = if rotation % 180 == 0 {
-        decoder.scale(1100, u16::MAX)?
+        decoder.scale(target, u16::MAX)?
     } else {
-        decoder.scale(u16::MAX, 1100)?
+        decoder.scale(u16::MAX, target)?
     };
     let pixels = decoder.decode()?;
     let gray = match decoder.info().context("Missing JPEG header")?.pixel_format {
@@ -355,10 +388,7 @@ pub fn inspect(doc: &Document, id: ObjectId, page: u32) -> Result<Layout> {
         width >= 16 && gray.len() == width as usize * height as usize,
         "Unsupported image size"
     );
-    let (pixels, width) = rotate(gray, width as usize, rotation);
-    let mut result = layout(page, &pixels, width);
-    result.rotation = rotation;
-    Ok(result)
+    Ok(rotate(gray, width as usize, rotation))
 }
 
 fn rotate(mut pixels: Vec<u8>, width: usize, rotation: i64) -> (Vec<u8>, usize) {

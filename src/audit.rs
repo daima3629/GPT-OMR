@@ -173,7 +173,7 @@ pub fn check(
         .flat_map(|p| &p.systems)
         .map(|s| s.bar_ends.len())
         .collect();
-    if detected != systems {
+    if !layouts.is_empty() && detected != systems {
         warnings
             .push(json!({"issue":"check system boundaries","scan":detected,"musicxml":systems}));
     }

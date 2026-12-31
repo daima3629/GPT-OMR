@@ -98,7 +98,7 @@ fn repair_measure(m: Node, ticks: u32, body: &str, edits: &mut Vec<Edit>) -> Opt
     Some("separate sustained lower voice")
 }
 
-fn fix(source: &str) -> Result<(String, Vec<serde_json::Value>)> {
+pub fn fix(source: &str) -> Result<(String, Vec<serde_json::Value>)> {
     let start = source
         .find("<score-partwise")
         .context("Expected partwise MusicXML")?;

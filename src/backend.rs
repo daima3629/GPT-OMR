@@ -193,5 +193,5 @@ pub fn transcribe(
         path.display(),
         report["summary"]
     );
-    Ok(())
+    crate::reconcile::run(&path, layouts, &suffix(base, ".refined.musicxml"), meter)
 }

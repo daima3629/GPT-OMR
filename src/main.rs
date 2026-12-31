@@ -1,13 +1,20 @@
 mod audit;
 mod backend;
+mod clefs;
 mod compare;
+mod heads;
+mod keys;
 mod layout;
 mod musicxml;
 mod pdf;
+mod pulse;
 mod recognition;
+mod reconcile;
+mod recover;
 mod repair;
 mod rhythm;
 mod scan;
+mod split;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -23,17 +30,29 @@ use std::{fs, path::PathBuf};
 struct Args {
     /// Input PDF, or predicted MusicXML when using --reference.
     input: PathBuf,
+    /// Split the first two vocal parts of a condensed MusicXML draft into SATB.
+    #[arg(long, conflicts_with_all=["start","end","out","reference","audiveris","meter","repair","refine"])]
+    split_satb: bool,
     /// Repair unambiguous measure rests and overlapping voices in a MusicXML draft.
     #[arg(long, conflicts_with_all=["start","end","out","reference","audiveris","meter"])]
     repair: bool,
     /// Compare the input MusicXML against a reference MusicXML.
     #[arg(long, conflicts_with_all=["start", "end", "out"])]
     reference: Option<PathBuf>,
+    /// Match the same number of parts by document order, even with duplicate names.
+    #[arg(long, requires = "reference")]
+    by_order: bool,
+    /// Inclusive reference measure indices for an excerpt, e.g. 14-18.
+    #[arg(long,requires="reference",value_parser=compare::range)]
+    measures: Option<(usize, usize)>,
+    /// Recheck an existing transcription against the selected scan pages.
+    #[arg(long,conflicts_with_all=["audiveris","repair","reference"],value_name="MUSICXML")]
+    refine: Option<PathBuf>,
     /// Run a local Audiveris executable or macOS .app on scan pages.
     #[arg(long, conflicts_with = "reference", value_name = "EXECUTABLE")]
     audiveris: Option<PathBuf>,
     /// Supply an initial time signature for scans, e.g. 12/8.
-    #[arg(long, requires="audiveris",value_parser=audit::meter)]
+    #[arg(long, value_parser=audit::meter,conflicts_with="reference")]
     meter: Option<(u32, u32)>,
     /// First PDF page, counted from 1.
     #[arg(long, default_value_t = 1)]
@@ -47,11 +66,18 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    ensure!(
+        args.meter.is_none() || args.audiveris.is_some() || args.refine.is_some(),
+        "--meter requires --audiveris or --refine"
+    );
     if args.repair {
         return repair::run(&args.input);
     }
+    if args.split_satb {
+        return split::run(&args.input);
+    }
     if let Some(reference) = args.reference {
-        return compare::run(&reference, &args.input);
+        return compare::run(&reference, &args.input, args.by_order, args.measures);
     }
     let begin = std::time::Instant::now();
     let doc = Document::load(&args.input).context("Cannot read PDF")?;
@@ -105,6 +131,14 @@ fn main() -> Result<()> {
             &path,
             serde_json::to_vec_pretty(&json!({"status":"layout-only","pages":scans}))?,
         )?;
+        if let Some(existing) = args.refine {
+            return reconcile::run(
+                &existing,
+                &scans,
+                &args.out.join(format!("{name}.refined.musicxml")),
+                args.meter,
+            );
+        }
         if let Some(program) = args.audiveris {
             return backend::transcribe(&program, &doc, &scans, &args.out.join(name), args.meter);
         }
@@ -114,6 +148,7 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    ensure!(args.refine.is_none(), "--refine requires scanned pages");
     rhythm::connect_ties(&mut measures);
     let notes = measures
         .iter()
