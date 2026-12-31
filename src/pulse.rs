@@ -75,6 +75,32 @@ fn bars<'a, 'b>(p: Node<'a, 'b>) -> Vec<Bar<'a, 'b>> {
         .collect()
 }
 
+fn extent(bar: &Bar) -> Option<u32> {
+    if bar.div == 0 || bar.m.attribute("implicit") == Some("yes") {
+        return None;
+    }
+    let mut cursor = 0u32;
+    let mut peak = 0;
+    let mut onset = 0u32;
+    for n in bar.m.children().filter(Node::is_element) {
+        match n.tag_name().name() {
+            "backup" => cursor = cursor.checked_sub(ticks(n)?)?,
+            "forward" => cursor = cursor.checked_add(ticks(n)?)?,
+            "note" if child(n, "grace").is_none() => {
+                if child(n, "chord").is_some() {
+                    peak = peak.max(onset.checked_add(ticks(n)?)?);
+                } else {
+                    onset = cursor;
+                    cursor = cursor.checked_add(ticks(n)?)?;
+                }
+            }
+            _ => {}
+        }
+        peak = peak.max(cursor);
+    }
+    Some(peak)
+}
+
 fn infer(parts: &[Vec<Bar>], start: usize, end: usize) -> Option<(u32, u32)> {
     if end - start < 4 {
         return None;
@@ -83,7 +109,9 @@ fn infer(parts: &[Vec<Bar>], start: usize, end: usize) -> Option<(u32, u32)> {
     let (mut dotted, mut plain) = (0, 0);
     for p in parts {
         for b in &p[start..end] {
-            let Some(d) = b.length else { continue };
+            let Some(d) = b.length.or_else(|| extent(b)) else {
+                continue;
+            };
             if !b.notes.iter().any(|&n| child(n, "pitch").is_some()) {
                 continue;
             }
@@ -111,7 +139,7 @@ fn infer(parts: &[Vec<Bar>], start: usize, end: usize) -> Option<(u32, u32)> {
     match q {
         3 if dotted >= 4 && dotted > plain => Some((6, 8)),
         2..=4 => Some((q as u32, 4)),
-        6 if dotted >= 3 => Some((12, 8)),
+        6 if dotted >= 2 => Some((12, 8)),
         _ => None,
     }
 }
@@ -188,6 +216,118 @@ fn template(target: &Bar, other: &Bar, expected: u32) -> Option<Vec<Edit>> {
         }
     }
     Some(changes)
+}
+
+// Correct a single missing beam after a dotted value, or a complete
+// tuplet mistakenly interpreted as straight notes (and vice versa).
+// A partial correction that still leaves the bar short is never accepted.
+fn rhythm_group(bar: &Bar, expected: u32) -> Option<(Vec<Edit>, &'static str)> {
+    let actual = bar.length?;
+    let mut patches = vec![];
+    if actual > expected {
+        for pair in bar.notes.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            if child(a, "dot").is_none()
+                || child(b, "dot").is_some()
+                || child(a, "time-modification").is_some()
+                || child(b, "time-modification").is_some()
+                || text(a, "type") != text(b, "type")
+                || x(b)? <= x(a)?
+            {
+                continue;
+            }
+            let short = match text(b, "type")? {
+                "eighth" => "16th",
+                "quarter" => "eighth",
+                "16th" => "32nd",
+                _ => continue,
+            };
+            let d = actual - expected;
+            if ticks(a)? != d.checked_mul(3)? || ticks(b)? != d.checked_mul(2)? {
+                continue;
+            }
+            patches.push(vec![
+                (
+                    child(b, "duration")?.range(),
+                    format!("<duration>{d}</duration>"),
+                ),
+                (child(b, "type")?.range(), format!("<type>{short}</type>")),
+            ]);
+        }
+        if patches.len() == 1 {
+            return Some((patches.pop()?, "dotted pair"));
+        }
+    }
+    let mut changes = vec![];
+    if expected > actual && bar.notes.len() >= 3 {
+        let mut count = 0;
+        let mut added = 0u32;
+        for &n in &bar.notes {
+            if let Some(t) = child(n, "time-modification") {
+                if text(t, "actual-notes") != Some("3")
+                    || text(t, "normal-notes") != Some("2")
+                    || ticks(n)? % 2 != 0
+                {
+                    return None;
+                }
+                let d = ticks(n)?;
+                added = added.checked_add(d / 2)?;
+                changes.push((t.range(), String::new()));
+                changes.push((
+                    child(n, "duration")?.range(),
+                    format!("<duration>{}</duration>", d.checked_add(d / 2)?),
+                ));
+                for nt in n.descendants().filter(|c| c.has_tag_name("tuplet")) {
+                    changes.push((nt.range(), String::new()));
+                }
+                count += 1;
+            }
+        }
+        if count >= 2 && expected - actual == added {
+            return Some((changes, "discard spurious tuplet ratio"));
+        }
+    }
+    if actual > expected
+        && bar
+            .notes
+            .iter()
+            .any(|&n| child(n, "time-modification").is_some())
+    {
+        let mut candidates = vec![];
+        for start in 0..bar.notes.len() {
+            let mut span = 0u32;
+            for (offset, &n) in bar.notes[start..].iter().enumerate() {
+                if child(n, "time-modification").is_some()
+                    || child(n, "dot").is_some()
+                    || ticks(n)? % 3 != 0
+                {
+                    break;
+                }
+                span = span.checked_add(ticks(n)?)?;
+                if span > bar.div * 3 / 2 {
+                    break;
+                }
+                if offset > 0 && span * 2 == bar.div * 3 && span / 3 == actual - expected {
+                    candidates.push(start..start + offset + 1);
+                }
+            }
+        }
+        if candidates.len() == 1 {
+            for &n in &bar.notes[candidates.pop()?] {
+                let pos = child(n, "accidental")
+                    .or_else(|| child(n, "type"))?
+                    .range()
+                    .end;
+                changes.push((pos..pos,"<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>".into()));
+                changes.push((
+                    child(n, "duration")?.range(),
+                    format!("<duration>{}</duration>", ticks(n)? / 3 * 2),
+                ));
+            }
+            return Some((changes, "complete triplet group"));
+        }
+    }
+    None
 }
 
 fn time_tag(m: Node, meter: (u32, u32)) -> Option<Edit> {
@@ -296,6 +436,9 @@ pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> R
             {
                 edits.extend(changes);
                 log.push(json!({"action":"aligned rhythm","measure":j+1,"part_index":i+1,"template_part":k+1}));
+            } else if let Some((changes, reason)) = rhythm_group(bar, expected) {
+                edits.extend(changes);
+                log.push(json!({"action":reason,"measure":j+1,"part_index":i+1}));
             }
         }
     }
@@ -304,6 +447,40 @@ pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn infer_from_chords_and_backups_without_counting_them_twice() {
+        let note = "<note><pitch/><duration>3</duration><type>quarter</type><dot/></note>";
+        let chord = note.replace("<pitch/>", "<chord/><pitch/>");
+        let notes = format!("{note}{chord}").repeat(4);
+        let m = format!(
+            "<measure><attributes><divisions>2</divisions></attributes>{notes}<backup><duration>12</duration></backup>{notes}</measure>"
+        );
+        let part = format!("<part>{}</part>", m.repeat(4));
+        let xml = format!("<score-partwise>{part}{part}</score-partwise>");
+        let result = super::refine(&xml, None, &mut vec![]).unwrap();
+        assert_eq!(
+            result
+                .matches("<beats>12</beats><beat-type>8</beat-type>")
+                .count(),
+            2
+        );
+        assert_eq!(super::refine(&xml, Some((6, 4)), &mut vec![]).unwrap(), xml);
+    }
+
+    #[test]
+    fn single_missing_beam_after_dotted_note() {
+        let part = r#"<part><measure><attributes><divisions>4</divisions></attributes>
+        <note default-x="8"><pitch/><duration>3</duration><type>eighth</type><dot/></note>
+        <note default-x="22"><pitch/><duration>2</duration><type>eighth</type></note></measure></part>"#;
+        let xml = format!("<score-partwise>{part}{part}</score-partwise>");
+        let fixed = super::refine(&xml, Some((1, 4)), &mut vec![]).unwrap();
+        assert_eq!(
+            fixed
+                .matches("<duration>1</duration><type>16th</type>")
+                .count(),
+            2
+        );
+    }
     #[test]
     fn correct_dots_only_for_matching_attacks() {
         let part = |x, d, dot: &str| {

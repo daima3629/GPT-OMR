@@ -270,7 +270,13 @@ fn compare(reference: &Score, predicted: &Score) -> serde_json::Value {
             differences.push(diff);
         }
     }
-    let ratio = |a: usize, b: usize| (b > 0).then(|| a as f64 / b as f64);
+    let ratio = |a: usize, b: usize| {
+        if b == 0 {
+            None
+        } else {
+            Some(a as f64 / b as f64)
+        }
+    };
     json!({"total":total,"parts":parts,"differences":differences,"metrics":{
         "precision":ratio(total.with_staff,total.predicted),
         "recall":ratio(total.with_staff,total.reference),

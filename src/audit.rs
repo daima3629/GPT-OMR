@@ -44,6 +44,7 @@ pub fn check(
     let mut changes = vec![];
     let mut warnings = vec![];
     let mut flagged = BTreeSet::new();
+    let mut unchecked = 0;
     let mut systems = vec![];
     let mut part_lengths = vec![];
     let mut ratios: Vec<_> = layouts
@@ -158,6 +159,9 @@ pub fn check(
             if measures == 1 && length.is_none() {
                 warnings.push(json!({"part":id,"issue":"missing initial meter"}));
             }
+            if length.is_none() {
+                unchecked += 1;
+            }
             if let Some(expected) = length
                 && (max - expected).abs() > 0.001
                 && m.attribute("implicit") != Some("yes")
@@ -187,7 +191,7 @@ pub fn check(
     }
     Document::parse(&clean)?;
     let summary = json!({"notes":notes,"measures":part_lengths.first(),"parts":part_lengths.len(),"systems":systems.len(),
-        "pages":layouts.len(),"warnings":warnings.len(),"duration_flags":flagged.len()});
+        "pages":layouts.len(),"warnings":warnings.len(),"duration_flags":flagged.len(),"part_measures_without_meter":unchecked});
     let report = json!({"status":"draft","engine":"Audiveris","meter_override":initial,
         "summary":summary,"warnings":warnings});
     Ok((format!("{}{}", &xml[..start], clean), report))
