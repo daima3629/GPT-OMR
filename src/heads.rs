@@ -21,6 +21,7 @@ pub struct Stemmed {
     pub open: bool,
     pub up: bool,
     pub both_stems: bool,
+    pub displaced: bool,
     pub dotted: bool,
     pub stem_height: f64,
     pub beams: u32,
@@ -127,7 +128,18 @@ impl Raster<'_> {
                         && score(&[(0., 1.62), (0., 1.46), (0., 0.52), (0., -0.49), (0., -1.45)])
                             < 0.19
                     {
-                        hits.push(((6, 8), x));
+                        let top = if score(&[(-0.18, -1.76), (0.05, -1.78), (0.22, -1.8)]) > 0.7
+                            && ink(0.42, -1.44) < 0.45
+                        {
+                            5
+                        } else if score(&[(-0.44, -0.78), (-0.53, -0.7), (-0.55, -0.82)]) < 0.45
+                            && score(&[(0.49, -1.21), (0.5, -1.38), (0.33, -0.72)]) > 0.67
+                        {
+                            9
+                        } else {
+                            6
+                        };
+                        hits.push(((top, 8), x));
                         break;
                     }
                     let four = |cy: f64| {
@@ -198,8 +210,14 @@ impl Raster<'_> {
         let end = (right as f64 * scale) as usize;
         let mut best = None;
         let mut length = usize::from(left != 0);
-        for direction in [-1, 1] {
-            let order = if direction == -1 {
+        let mut canceled_at = 0;
+        let mut last_sign = 0;
+        for direction in [-1i32, 1, -2, 2] {
+            let natural = direction.abs() == 2;
+            if natural && left == 0 {
+                continue;
+            }
+            let order = if direction < 0 {
                 [0, 3, -1, 2, -2, 1, -3]
             } else {
                 [4, 1, 5, 2, -1, 3, 0]
@@ -240,10 +258,21 @@ impl Raster<'_> {
                                     .sum::<f64>()
                                     / 7.
                             };
-                            if column(0.) < 0.78 {
+                            if column(0.) < if natural { 0.66 } else { 0.78 } {
                                 continue;
                             }
-                            let ok = if direction < 0 {
+                            let ok = if natural {
+                                ink(0., 0.81) + ink(0., 1.22) < 0.9
+                                    && ink(0.23, -0.5) + ink(0.23, 0.5) > 1.08
+                                    && [0.38, 0.43, 0.48, 0.53, 0.58].into_iter().any(|u| {
+                                        ink(u, -0.8) + ink(u, -1.22) < 0.9
+                                            && ink(u, 0.8)
+                                                + ink(u, 0.22)
+                                                + ink(u, -0.21)
+                                                + ink(u, 1.18)
+                                                > 2.6
+                                    })
+                            } else if direction < 0 {
                                 ink(0., 0.8) < 0.5
                                     && ink(0.22, -0.16) < 0.6
                                     && ink(0.47, -0.23)
@@ -283,7 +312,7 @@ impl Raster<'_> {
                         .iter()
                         .filter(|z| z.iter().any(|x| (x.abs_diff(v) as f64) < gap * 0.42))
                         .count();
-                    if n >= if j == 0 { 3 } else { 2 } {
+                    if n >= if j == 0 && !natural { 3 } else { 2 } {
                         next.push(v);
                     }
                 }
@@ -293,13 +322,22 @@ impl Raster<'_> {
                 next.sort_unstable();
                 next.dedup();
                 marks = next;
-                if j + 1 > length {
+                if natural {
+                    if j >= 1 {
+                        canceled_at = canceled_at.max(*marks.last()?);
+                    }
+                } else if j + 1 > length {
                     length = j + 1;
                     best = Some(direction * length as i32);
+                    last_sign = *marks.last()?;
                 }
             }
         }
-        best
+        if canceled_at > 0 && last_sign <= canceled_at + (gap * 0.65) as usize {
+            Some(0)
+        } else {
+            best
+        }
     }
     fn ink(&self, x: f64, y: f64) -> f64 {
         let (i, j) = (x as usize, y as usize);
@@ -469,7 +507,7 @@ impl Raster<'_> {
     // Absence of evidence is not evidence of a bass clef.
     fn treble(&self, row: &Row, scale: f64) -> bool {
         let g = row.gap * scale;
-        for x in (self.width / 25..self.width / 3).step_by(2) {
+        for x in self.width / 25..self.width / 3 {
             let x = x as f64;
             let y = row.center(x / scale) * scale;
             let at = |u: f64, v: f64| self.ink(x + u * g, y + v * g);
@@ -501,17 +539,153 @@ impl Raster<'_> {
             return [-1., 1.].into_iter().all(|side| {
                 (0..8)
                     .filter(|&j| {
-                        let dy = side * (2.64 + 0.09 * f64::from(j));
+                        let dy = side * (2.36 + 0.09 * f64::from(j));
                         let count = (3..=33)
                             .filter(|&i| at(f64::from(i) * 0.1, dy) > 0.5)
                             .count();
                         (3..=13).contains(&count)
                     })
                     .count()
-                    >= 6
+                    >= 5
             });
         }
         false
+    }
+
+    // Compare the shape at the beginning of a piano staff with the clefs
+    // printed in the same typeface on the soprano and bass staves. Ignore
+    // the staff lines and allow a little drift from scanning or page curl.
+    fn piano_clef(&self, rows: &[Row], scale: f64, index: usize) -> Option<bool> {
+        let g = rows[0].gap * scale;
+        let bass = if rows.len() == 4 { 1 } else { 3 };
+        let x = (self.width / 25..self.width / 3).find(|&u| {
+            [0, bass, index].iter().all(|&k| {
+                let r = &rows[k];
+                let y = r.center(u as f64 / scale) * scale;
+                (-7..=7)
+                    .filter(|&i| {
+                        (-2..=2)
+                            .any(|dx| self.ink(u as f64 + dx as f64, y + i as f64 * g * 0.25) > 0.5)
+                    })
+                    .count()
+                    >= 14
+            })
+        })? as f64;
+        let shape = |k: usize, dx: f64, dy: f64| {
+            let r = &rows[k];
+            let mid = (r.center(x / scale) + 0.5) * scale - 0.5;
+            let mut samples = vec![];
+            for j in -23i32..=23 {
+                if (j % 8).abs() <= 1 || (j % 8).abs() == 7 {
+                    continue;
+                }
+                for i in 5..=28 {
+                    samples.push(
+                        self.ink(x + g * (i as f64 / 8. + dx), mid + g * (j as f64 / 8. + dy))
+                            > 0.48,
+                    );
+                }
+            }
+            samples
+        };
+        let high = shape(0, 0., 0.);
+        let low = shape(bass, 0., 0.);
+        let mut matches = [0.; 2];
+        for dx in -4..=4 {
+            for dy in -1..=1 {
+                let notes = shape(index, dx as f64 / 8., dy as f64 / 8.);
+                for (i, prototype) in [&high, &low].iter().enumerate() {
+                    let mut both = 0;
+                    let mut either = 0;
+                    for (&a, &b) in prototype.iter().zip(&notes) {
+                        both += usize::from(a && b);
+                        either += usize::from(a || b);
+                    }
+                    if either > 60 {
+                        matches[i] = f64::max(matches[i], both as f64 / either as f64);
+                    }
+                }
+            }
+        }
+        (matches[0].max(matches[1]) > 0.48 && (matches[0] - matches[1]).abs() > 0.12)
+            .then_some(matches[0] > matches[1])
+    }
+
+    // Small change clefs on the piano staves. The F clef has two dots
+    // straddling line four. The G clef loops above and below the staff.
+    fn changes(&self, row: &Row, scale: f64) -> Vec<(f64, char)> {
+        let mut found: Vec<(f64, char)> = vec![];
+        let track = self.track(row, scale);
+        for i in self.width / 12..self.width {
+            let f = (i % 64) as f64 / 64.;
+            let (a, b) = track[i / 64];
+            let (c, d) = track[i / 64 + 1];
+            let g = b + (d - b) * f;
+            let y = a + (c - a) * f;
+            let x = i as f64;
+            if found.last().is_some_and(|p| x - p.0 * scale < g * 2.) {
+                continue;
+            }
+            for v in [-0.08, 0., 0.08] {
+                let ink = |u: f64, h: f64| (self.ink(x + u * g, y + (h + v) * g) * 1.28).min(1.);
+                let score = |pts: &[(f64, f64)]| {
+                    pts.iter().map(|&(u, h)| ink(u, h)).sum::<f64>() / pts.len() as f64
+                };
+                if ink(0., -1.36) > 0.5
+                    && ink(0., -0.63) > 0.5
+                    && score(&[
+                        (-0.54, -1.24),
+                        (-0.49, -0.78),
+                        (-0.6, -0.33),
+                        (-0.75, 0.14),
+                        (-1.42, -0.79),
+                        (-1.51, -1.18),
+                        (-1.32, -1.17),
+                        (-1.16, -1.64),
+                    ]) > 0.78
+                    && score(&[
+                        (0.25, -1.35),
+                        (0.23, -0.62),
+                        (-0.27, -1.35),
+                        (-0.92, -1.3),
+                        (-0.95, -0.73),
+                        (-1.39, -0.42),
+                    ]) < 0.25
+                {
+                    found.push((x / scale, '?'));
+                    break;
+                }
+                if ink(-0.25, 2.53) > 0.56
+                    && ink(0.38, -1.75) > 0.45
+                    && score(&[
+                        (-0.31, 2.39),
+                        (-0.18, 2.67),
+                        (0., -1.47),
+                        (0.49, -0.82),
+                        (0.19, -0.45),
+                        (-0.67, 0.34),
+                        (-0.73, 0.75),
+                        (-0.36, 0.75),
+                        (0.12, 0.46),
+                        (0.56, 0.67),
+                        (0.55, 1.23),
+                        (-0.55, 1.36),
+                    ]) > 0.77
+                    && score(&[
+                        (-0.33, -1.4),
+                        (0.22, -1.38),
+                        (0.13, -0.8),
+                        (-0.45, -0.54),
+                        (0.49, -0.23),
+                        (0.26, 1.15),
+                    ]) < 0.31
+                {
+                    found.push((x / scale, '&'));
+                    break;
+                }
+            }
+        }
+        found
     }
 
     fn stem(
@@ -537,6 +711,7 @@ impl Raster<'_> {
                 if d > best.0 && d > 0.62 {
                     let h = (25..=80)
                         .find(|&j| dark(f64::from(j) * 0.1) < 0.32)
+                        .or_else(|| (81..=175).find(|&j| dark(f64::from(j) * 0.1) < 0.32))
                         .unwrap_or(80);
                     best = (d, s > 0., f64::from(h) * 0.1);
                 }
@@ -817,7 +992,7 @@ impl Raster<'_> {
         found
     }
 
-    fn stemmed(&self, row: &Row, scale: f64, lower: i32) -> Vec<Stemmed> {
+    fn stemmed(&self, row: &Row, scale: f64, lower: i32, upper: i32) -> Vec<Stemmed> {
         let track = self.track(row, scale);
         let mut candidates = vec![];
         for x in (0..self.width).step_by(2) {
@@ -827,7 +1002,7 @@ impl Raster<'_> {
             let g = b + fraction * (d - b);
             let mid = a + fraction * (c - a);
             let x = x as f64;
-            for step in lower..=10 {
+            for step in lower..=upper {
                 let y = mid - f64::from(step) * g * 0.5;
                 let normal = self.ink(x + 0.34 * g, y - 0.36 * g) >= 0.43
                     && self.ink(x - 0.34 * g, y + 0.36 * g) >= 0.43;
@@ -860,18 +1035,23 @@ impl Raster<'_> {
                     }
                 }
                 let (score, open, x, y) = best;
-                if score < 0.86 {
+                let shifted = score > 0.81
+                    && candidates
+                        .iter()
+                        .rev()
+                        .take_while(|other: &&Stemmed| x - other.head.x * scale < 1.6 * g)
+                        .any(|other| {
+                            other.open == open
+                                && (other.head.step - step).abs() == 1
+                                && x - other.head.x * scale > 0.88 * g
+                        });
+                if score < 0.86 && !shifted {
                     continue;
                 }
+                let mut displaced = false;
                 let Some((up, stem_height)) = self.stem(x, y, g, false, None).or_else(|| {
-                    if open
-                        && score > 0.895
-                        && candidates.iter().any(|other: &Stemmed| {
-                            other.open
-                                && (other.head.step - step).abs() == 1
-                                && (other.head.x * scale - x).abs() < 1.5 * g
-                        })
-                    {
+                    if shifted {
+                        displaced = true;
                         self.stem(x, y, g, true, None)
                     } else {
                         None
@@ -892,9 +1072,10 @@ impl Raster<'_> {
                         accidental: None,
                     },
                     up,
+                    displaced,
                     both_stems: self.stem(x, y, g, false, Some(!up)).is_some(),
                     stem_height,
-                    beams: if open {
+                    beams: if open || displaced {
                         0
                     } else {
                         self.beams(x, y, g, up, stem_height)
@@ -1071,12 +1252,30 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
         row.treble_clef = raster.treble(row, scale);
         row.whole_heads = raster.heads(row, scale);
         let bottom = layout.systems.iter().any(|s| s.last_staff == idx + 1);
-        row.stemmed = raster.stemmed(row, scale, if bottom { -16 } else { -10 });
+        let right = layout.systems.iter().any(|s| s.last_staff == idx + 2);
+        row.stemmed = raster.stemmed(
+            row,
+            scale,
+            if bottom {
+                -16
+            } else if right {
+                -13
+            } else {
+                -10
+            },
+            if right { 15 } else { 10 },
+        );
         row.rests = raster.rests(row, scale);
     }
     for s in &mut layout.systems {
-        if matches!(s.last_staff + 1 - s.first_staff, 4 | 6) {
+        if matches!(s.last_staff + 1 - s.first_staff, 4 | 6 | 8) {
             let rows = &mut layout.staves[s.first_staff - 1..s.last_staff];
+            for k in rows.len() - 2..rows.len() {
+                rows[k].clef_changes = raster.changes(&rows[k], scale);
+                if let Some(is_g) = raster.piano_clef(rows, scale, k) {
+                    rows[k].treble_clef = is_g;
+                }
+            }
             let mut left = 0;
             for &x in &s.bar_ends {
                 s.signatures.push(raster.signature(rows, scale, left, x));
@@ -1093,6 +1292,10 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
                     }
                 }
                 left = x;
+            }
+            if left > 0 {
+                s.trailing_cancellation =
+                    raster.signature(rows, scale, left, layout.width) == Some(0);
             }
         }
     }

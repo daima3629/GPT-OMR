@@ -15,9 +15,9 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
     let from = m.events.len();
     let in_bar = |h: &Head| h.x > m.left + 0.55 * row.gap && h.x < m.right - 0.55 * row.gap;
     let mut pitches = BTreeMap::new();
-    let center = m.rows[i].pitch(0., row.mid);
+    let staff = &m.rows[i];
     let mut event = |h: Head, start, duration, dotted, voice| {
-        let pitch = center + h.step;
+        let pitch = staff.pitch(h.x, row.mid) + h.step;
         if let Some(value) = h.accidental {
             pitches.insert(pitch, value);
         }
@@ -55,19 +55,78 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
         }
         t += 32;
     }
+    // A sustained half-note chord in compound duple time can share
+    // its staff with a moving line. Treat the first cluster separately
+    // when a dot and a second attack both supply evidence.
+    if i >= 4
+        && t == 0
+        && m.length() == 24
+        && let Some(first) = notes.first().filter(|n| n.open)
+    {
+        let count = notes
+            .iter()
+            .take_while(|n| n.open && n.head.x - first.head.x < row.gap * 1.4)
+            .count();
+        if count < notes.len()
+            && notes[..count].iter().any(|n| n.dotted)
+            && notes[count..].iter().any(|n| !n.open)
+        {
+            for h in notes.drain(..count) {
+                m.events.push(event(h.head, 0, 24, true, 1));
+            }
+            t = 24;
+            m.warnings.insert("check sustained piano chord");
+        }
+    }
+    // Split a dotted held chord with its own stem from the initial
+    // attack of a faster line, including chords spanning several heads.
+    if i >= 4
+        && t == 0
+        && m.length() == 24
+        && let Some(first) = notes.first()
+    {
+        let x = first.head.x;
+        let simultaneous = notes
+            .iter()
+            .take_while(|e| e.head.x - x < row.gap * 0.55)
+            .count();
+        let start = &notes[..simultaneous];
+        let long = |n: &&crate::heads::Stemmed| n.dotted && !n.open && n.beams == 0;
+        if start.iter().any(long)
+            && start.iter().any(|n| !long(n))
+            && start
+                .iter()
+                .all(|n| (n.up == first.up) == (long(n) == long(first)))
+            && notes
+                .get(simultaneous)
+                .is_some_and(|n| n.head.x - x > row.gap * 1.45)
+        {
+            notes.retain(|n| {
+                if n.head.x - x < row.gap * 0.55 && long(n) {
+                    m.events.push(event(n.head, 0, 12, true, 1));
+                    return false;
+                }
+                true
+            });
+            t = 12;
+        }
+    }
     let moving = if t == 0 { 1 } else { 2 };
-    let mut independent = vec![];
+    let mut independent: Vec<&crate::heads::Stemmed> = vec![];
     if i >= 4 {
         for pair in notes.windows(2) {
             if (pair[1].head.x - pair[0].head.x).abs() < 0.45 * row.gap
                 && pair[0].up != pair[1].up
                 && pair[0].beams != pair[1].beams
             {
-                independent.push(if pair[0].beams < pair[1].beams {
+                let sustained = if pair[0].beams < pair[1].beams {
                     pair[0]
                 } else {
                     pair[1]
-                });
+                };
+                if !independent.iter().any(|&n| std::ptr::eq(n, sustained)) {
+                    independent.push(sustained);
+                }
             }
         }
         notes.retain(|n| !independent.iter().any(|other| std::ptr::eq(*other, *n)));
@@ -82,19 +141,46 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
             .take_while(|e| {
                 e.head.x - n.head.x < row.gap * 0.55
                     || (i >= 4
-                        && n.open
-                        && e.open
-                        && e.up == n.up
+                        && n.open == e.open
                         && e.head.x - n.head.x < row.gap * 1.4
-                        && notes.iter().any(|v| {
-                            (v.head.x - n.head.x).abs() < row.gap * 0.5
-                                && (v.head.step - e.head.step).abs() == 1
-                        }))
+                        && notes
+                            .iter()
+                            .take_while(|v| v.head.x - n.head.x < row.gap * 1.4)
+                            .any(|v| {
+                                (v.head.step - e.head.step).abs() == 1
+                                    || (v.head.step - n.head.step).abs() == 1
+                            }))
             })
             .count();
         let chord = &notes[..count];
-        let dots = chord.iter().filter(|e| e.dotted).count() * 2 > chord.len();
-        let beams = chord.iter().map(|e| e.beams).max().unwrap_or(0);
+        let dots = chord.iter().filter(|e| e.dotted).count() * 2 > chord.len()
+            || (i >= 4
+                && m.meter.1 == 8
+                && chord.len() >= 2
+                && chord
+                    .iter()
+                    .any(|e| e.dotted && e.head.x - n.head.x > row.gap * 0.8))
+            || (i >= 4
+                && n.open
+                && cursor == 0
+                && m.length() == 24
+                && count == notes.len()
+                && chord.iter().any(|e| e.dotted));
+        // A displaced second can mistake ledger lines for three beams.
+        // Trust the shared stem if at least two aligned heads agree.
+        let beams = if i >= 4
+            && count >= 3
+            && n.beams < 3
+            && chord[..count - 1]
+                .iter()
+                .all(|e| e.head.x - n.head.x < row.gap * 0.55 && e.beams == n.beams)
+            && chord[count - 1].head.x - n.head.x > row.gap * 0.8
+            && chord[count - 1].beams == 3
+        {
+            n.beams
+        } else {
+            chord.iter().map(|e| e.beams).max().unwrap_or(0)
+        };
         let dur = if n.open { 16 } else { 8 >> beams.min(3) };
         let duration = if dots { dur * 3 / 2 } else { dur };
         if chord.iter().any(|e| e.open != n.open || e.up != n.up) {
@@ -145,7 +231,7 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
         rests.retain(|r| r.duration != 16);
     }
     let sum = rests.iter().map(|r| rest_ticks(r)).sum::<u32>();
-    if t == 0
+    if (t == 0 || (t == 24 && i >= 4))
         && cursor > 0
         && (cursor + sum <= m.length()
             || (i < 4
@@ -157,7 +243,11 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
         for r in rests {
             let duration = rest_ticks(r);
             let mut start = 0;
-            for n in m.events.iter_mut().filter(|e| e.row == i) {
+            for n in m
+                .events
+                .iter_mut()
+                .filter(|e| e.row == i && e.voice == moving)
+            {
                 if n.x < r.x {
                     start = start.max(n.start + n.duration);
                 } else {
@@ -169,7 +259,7 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
                 lane: i,
                 x: r.x,
                 y: row.mid,
-                voice: 1,
+                voice: moving,
                 start,
                 duration,
                 dotted: r.dotted,
@@ -389,6 +479,78 @@ fn compound_columns(m: &mut Measure, rows: &[Row]) {
     }
 }
 
+// A sustained dotted chord and a moving line often alternate visually
+// on the same staff. Require both spacing and metrical evidence before
+// assigning a new voice, keeping all notes in each chord together.
+fn overlapping_piano(m: &mut Measure) {
+    if m.meter != (6, 8) {
+        return;
+    }
+    for row in 4..m.rows.len() {
+        let ids: Vec<_> = m
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.row == row)
+            .map(|(i, _)| i)
+            .collect();
+        if ids
+            .iter()
+            .any(|&i| m.events[i].voice != 1 || m.events[i].pitch.is_none())
+            || ids
+                .iter()
+                .all(|&i| m.events[i].start + m.events[i].duration <= 24)
+        {
+            continue;
+        }
+        let Some(&first) = ids.first() else {
+            continue;
+        };
+        let x0 = m.events[first].x;
+        let width = m.right - x0;
+        if width < 14. * m.rows[row].gap {
+            continue;
+        }
+        let mut groups: Vec<Vec<usize>> = vec![];
+        for i in ids {
+            if let Some(g) = groups.last_mut()
+                && m.events[g[0]].start == m.events[i].start
+            {
+                g.push(i);
+            } else {
+                groups.push(vec![i]);
+            }
+        }
+        let mut positions = vec![];
+        let mut previous = [0; 2];
+        for g in &groups {
+            let n = &m.events[g[0]];
+            let estimate = (n.x - x0) * 24. / width;
+            let t = 2 * (estimate / 2.).round() as u32;
+            let voice = usize::from(n.duration == 12 && g.len() >= 2 && t.is_multiple_of(12));
+            if (estimate - t as f64).abs() > 0.95 || t < previous[voice] || t + n.duration > 24 {
+                break;
+            }
+            positions.push((t, voice + 1));
+            previous[voice] = t + n.duration;
+        }
+        if positions.len() == groups.len()
+            && previous.contains(&24)
+            && previous[1] > 0
+            && previous[0] > 0
+        {
+            for (group, (t, v)) in groups.iter().zip(positions) {
+                for &i in group {
+                    m.events[i].start = t;
+                    m.events[i].voice = v;
+                }
+            }
+            m.warnings
+                .insert("check sustained chord against moving piano line");
+        }
+    }
+}
+
 fn scale_time(m: &mut Measure) {
     m.tick_scale = 3;
     let mut previous = BTreeMap::new();
@@ -433,6 +595,27 @@ fn align_attacks(m: &mut Measure) {
     for (ids, space) in pending {
         let mut shift = 0;
         let mut prev = None;
+        let first = &m.events[ids[0]];
+        // A run starting after a sustained chord often lacks its initial
+        // rest. Inherit the next confirmed offset for a short pickup.
+        if first.row >= 4
+            && first.voice > 1
+            && first.duration <= 6
+            && m.meter.1 == 8
+            && anchors
+                .iter()
+                .any(|&(x, t)| t == 0 && x + 2. * m.rows[first.row].gap < first.x)
+            && let Some(next) = ids
+                .iter()
+                .map(|&i| &m.events[i])
+                .find(|n| n.start > first.start)
+            && next.x - first.x < 3.6 * m.rows[first.row].gap
+            && anchors.iter().any(|&(x, t)| {
+                (x - next.x).abs() < 0.55 * m.rows[first.row].gap && t == next.start + space
+            })
+        {
+            shift = space;
+        }
         for &idx in ids.iter() {
             let n = &mut m.events[idx];
             let gap = m.rows[n.row].gap;
@@ -519,9 +702,35 @@ fn separate(m: &mut Measure, source: &Row) -> [Row; 2] {
 }
 
 pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path) -> Result<()> {
+    let main = read(pages, meter, initial, out, None)?;
+    if pages
+        .iter()
+        .any(|page| page.systems.iter().any(|s| page.has_piano_ossia(s)))
+    {
+        read(
+            pages,
+            meter,
+            initial,
+            &out.with_extension("ossia.musicxml"),
+            Some(&main),
+        )?;
+    }
+    Ok(())
+}
+
+fn read(
+    pages: &[Layout],
+    meter: (u32, u32),
+    initial: Option<i32>,
+    out: &Path,
+    primary: Option<&[Measure]>,
+) -> Result<Vec<Measure>> {
+    let alternative = primary.is_some();
     let mut fifths = initial.unwrap_or_default();
     let mut current = meter;
+    let mut canceled = false;
     let mut measures = vec![];
+    let mut replacements = vec![];
     ensure!(
         meter.1 <= 32,
         "The standalone reader supports meters up to a 32nd-note unit"
@@ -533,8 +742,10 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
             page.page
         );
         for (idx, s) in page.systems.iter().enumerate() {
+            let paired = page.has_piano_ossia(s);
             ensure!(
-                matches!(s.last_staff + 1 - s.first_staff, 4 | 6) && !s.bar_ends.is_empty(),
+                (matches!(s.last_staff + 1 - s.first_staff, 4 | 6) || paired)
+                    && !s.bar_ends.is_empty(),
                 "Expected four or six staves and visible barlines on page {}, system {}",
                 page.page,
                 idx + 1
@@ -543,6 +754,9 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
             let condensed = rows.len() == 4;
             let mut left = 0.;
             for (j, &x) in s.bar_ends.iter().enumerate() {
+                if canceled && j == 0 {
+                    fifths = 0;
+                }
                 if !measures.is_empty()
                     && let Some(&Some(time)) = s.meters.get(j)
                 {
@@ -554,6 +768,27 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
                     fifths = v;
                 }
                 let right = x as f64;
+                // An ossia can start or stop mid-system. Require staff
+                // evidence within this measure and an actual note.
+                let use_small = paired
+                    && rows[4..6]
+                        .iter()
+                        .all(|r| r.centers.iter().any(|&(u, _)| u > left && u < right))
+                    && rows[4..6].iter().any(|r| {
+                        r.stemmed
+                            .iter()
+                            .map(|n| n.head.x)
+                            .chain(r.whole_heads.iter().map(|h| h.x))
+                            .any(|u| u > left + r.gap && u < right - r.gap)
+                    });
+                let selected;
+                let rows = if paired {
+                    let offset = if alternative && use_small { 4 } else { 6 };
+                    selected = [&rows[..4], &rows[offset..offset + 2]].concat();
+                    &selected[..]
+                } else {
+                    rows
+                };
                 let mut m = Measure {
                     tick_scale: 1,
                     page: page.page,
@@ -597,6 +832,33 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
                         })
                         .collect(),
                 };
+                for (i, row) in rows[rows.len() - 2..].iter().enumerate() {
+                    let staff = &mut m.rows[4 + i];
+                    let first = row
+                        .stemmed
+                        .iter()
+                        .map(|n| n.head.x)
+                        .chain(row.whole_heads.iter().map(|n| n.x))
+                        .filter(|&x| x > left && x < right)
+                        .min_by(f64::total_cmp)
+                        .unwrap_or(left);
+                    for &(x, clef) in &row.clef_changes {
+                        if x <= first {
+                            staff.clefs[0].1 = clef;
+                        } else if x < right {
+                            staff.clefs.push((x, clef));
+                            m.warnings.insert("check piano clef change");
+                        }
+                    }
+                }
+                if use_small {
+                    replacements.push(measures.len() + 1);
+                    m.warnings.insert(if alternative {
+                        "check ossia piano"
+                    } else {
+                        "alternate piano available"
+                    });
+                }
                 if condensed {
                     for (i, row) in rows[..2].iter().enumerate() {
                         let [upper, lower] = separate(&mut m, row);
@@ -610,12 +872,21 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
                         lane(&mut m, row, i);
                     }
                 }
+                overlapping_piano(&mut m);
                 compound_columns(&mut m, rows);
                 scale_time(&mut m);
                 align_attacks(&mut m);
+                // Alternative accompaniment must never move vocal attacks.
+                if let Some(main) = primary {
+                    let original = &main[measures.len()];
+                    m.events.retain(|e| e.row >= 4);
+                    m.events
+                        .extend(original.events.iter().filter(|e| e.row < 4).cloned());
+                }
                 measures.push(m);
                 left = right;
             }
+            canceled = s.trailing_cancellation;
         }
     }
     let results: Vec<_> = measures
@@ -635,19 +906,66 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
     );
     let xml = crate::musicxml::export(&measures);
     roxmltree::Document::parse(&xml)?;
-    let report = json!({"engine":"native scan","status":"experimental","summary":summary,"measures":results,"meter":meter,"initial_fifths":initial});
+    let report = json!({"engine":"native scan","status":"experimental","summary":summary,"measures":results,"meter":meter,"initial_fifths":initial,"ossia_measures":replacements,"use_ossia":alternative});
     fs::write(
         out.with_extension("json"),
         serde_json::to_vec_pretty(&report)?,
     )?;
     fs::write(out, xml)?;
     println!("{} {summary} (experimental)", out.display());
-    Ok(())
+    Ok(measures)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dotted_chord_can_overlap_five_eighth_notes() {
+        let staff = Staff {
+            left: 0.,
+            right: 140.,
+            gap: 8.,
+            mid: 80.,
+            part: 4,
+            sub: 1,
+            clefs: vec![(0., '&')],
+        };
+        let mut m = Measure {
+            page: 1,
+            system: 1,
+            left: 0.,
+            right: 140.,
+            tick_scale: 1,
+            meter: (6, 8),
+            fifths: 0,
+            rows: vec![staff; 5],
+            warnings: Default::default(),
+            events: vec![],
+        };
+        for (k, x) in [20., 20., 40., 60., 80., 100., 120.]
+            .into_iter()
+            .enumerate()
+        {
+            m.events.push(Event {
+                x,
+                row: 4,
+                voice: 1,
+                pitch: Some(30 + k as i32),
+                start: if k < 2 { 0 } else { 4 * k as u32 + 4 },
+                duration: if k < 2 { 12 } else { 4 },
+                dotted: k < 2,
+                ..Default::default()
+            });
+        }
+        overlapping_piano(&mut m);
+        assert_eq!(
+            m.events
+                .iter()
+                .map(|e| (e.start, e.voice))
+                .collect::<Vec<_>>(),
+            [(0, 2), (0, 2), (4, 1), (8, 1), (12, 1), (16, 1), (20, 1)]
+        );
+    }
     #[test]
     fn select_close_group_and_preserve_other_eighths() {
         let mut notes: Vec<_> = [10., 30., 50., 86., 120.]

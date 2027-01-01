@@ -22,6 +22,7 @@ pub struct System {
     pub bar_ends: Vec<usize>,
     pub signatures: Vec<Option<i32>>,
     pub meters: Vec<Option<(u32, u32)>>,
+    pub trailing_cancellation: bool,
 }
 
 // Find vertical strokes between adjacent staves. Allow a pixel of skew
@@ -83,6 +84,7 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
                 bar_ends: std::mem::take(&mut ends),
                 signatures: vec![],
                 meters: vec![],
+                trailing_cancellation: false,
             });
             first = i + 1;
         }
@@ -94,6 +96,7 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
             bar_ends: ends,
             signatures: vec![],
             meters: vec![],
+            trailing_cancellation: false,
         });
     }
     for group in &mut groups {
@@ -123,6 +126,14 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
     groups
 }
 impl Layout {
+    pub fn has_piano_ossia(&self, s: &System) -> bool {
+        s.last_staff + 1 - s.first_staff == 8
+            && self.pairs.iter().any(|p| {
+                p.ossia_candidate == [s.first_staff + 4, s.first_staff + 5]
+                    && p.main_candidate == [s.last_staff - 1, s.last_staff]
+            })
+    }
+
     /// Keep seven staff spaces above and below the outer staves. Preserve
     /// the whole page whenever detection is too sparse to trust the bounds.
     pub fn region(&self, original: Option<(f64, f64)>) -> Result<(f64, f64, f64, f64)> {
@@ -166,6 +177,7 @@ pub struct Row {
     #[serde(skip)]
     pub centers: Vec<(f64, f64)>,
     pub treble_clef: bool,
+    pub clef_changes: Vec<(f64, char)>,
     pub whole_heads: Vec<crate::heads::Head>,
     pub stemmed: Vec<crate::heads::Stemmed>,
     pub rests: Vec<crate::heads::Rest>,
@@ -280,6 +292,7 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
             strips,
             centers,
             treble_clef: false,
+            clef_changes: vec![],
             whole_heads: vec![],
             stemmed: vec![],
             rests: vec![],
@@ -427,6 +440,48 @@ fn rotate(mut pixels: Vec<u8>, width: usize, rotation: i64) -> (Vec<u8>, usize) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alternative_piano_starts_in_second_bar() {
+        let mut image = vec![255; 640 * 720];
+        for (i, gap) in [8, 8, 8, 8, 6, 6, 8, 8].into_iter().enumerate() {
+            for l in 0..5 {
+                let at = (50 + 86 * i + (l * gap) - 2 * gap) * 640;
+                image[at + 20..at + 620].fill(0);
+            }
+        }
+        let mut pg = super::layout(1, &image, 640);
+        pg.systems = vec![super::System {
+            first_staff: 1,
+            last_staff: 8,
+            bar_ends: vec![320, 620],
+            signatures: vec![],
+            meters: vec![],
+            trailing_cancellation: false,
+        }];
+        assert!(pg.has_piano_ossia(&pg.systems[0]));
+        for (staff, x, step) in [(6, 110., 0), (6, 420., 0), (4, 420., 1)] {
+            let r = &mut pg.staves[staff];
+            r.whole_heads.push(crate::heads::Head {
+                x,
+                y: r.mid,
+                step,
+                score: 1.,
+                accidental: None,
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("score.native.musicxml");
+        crate::native::run(&[pg], (4, 4), None, &out).unwrap();
+        let main = std::fs::read_to_string(&out).unwrap();
+        let alt = std::fs::read_to_string(out.with_extension("ossia.musicxml")).unwrap();
+        assert_eq!(main.matches("<step>B</step>").count(), 2);
+        assert_eq!(alt.matches("<step>B</step>").count(), 1);
+        assert_eq!(alt.matches("<step>C</step>").count(), 1);
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.with_extension("json")).unwrap()).unwrap();
+        assert_eq!(report["ossia_measures"], serde_json::json!([2]));
+    }
+
     #[test]
     fn reduced_pair_above_main_piano() {
         let mut image = vec![255; 320 * 460];
