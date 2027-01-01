@@ -175,6 +175,10 @@ impl Layout {
 }
 #[derive(Serialize, Clone)]
 pub struct Row {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tie_candidates: Vec<(f64, f64, f64)>,
+    pub incoming_arc: Option<(f64, f64)>,
+    pub outgoing_arc: Option<(f64, f64)>,
     pub mid: f64,
     pub gap: f64,
     strips: Vec<usize>,
@@ -293,6 +297,9 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
             .collect();
         centers.sort_by(|a, b| a.0.total_cmp(&b.0));
         staves.push(Row {
+            tie_candidates: vec![],
+            incoming_arc: None,
+            outgoing_arc: None,
             mid,
             gap,
             strips,
@@ -470,6 +477,7 @@ mod tests {
         for (staff, x, step) in [(6, 110., 0), (6, 420., 0), (4, 420., 1)] {
             let r = &mut pg.staves[staff];
             r.whole_heads.push(crate::heads::Head {
+                diamond: false,
                 whole_dot: false,
                 x,
                 y: r.mid,

@@ -64,6 +64,8 @@ pub(crate) fn note(
         out.push_str("<notehead>x</notehead>")
     } else if e.symbol == '⊗' {
         out.push_str("<notehead>circle-x</notehead>")
+    } else if e.symbol == '◇' {
+        out.push_str(r#"<notehead filled="no">diamond</notehead>"#)
     }
     write!(out, "<staff>{staff}</staff>").unwrap();
     if e.tied_in || e.tied_out {

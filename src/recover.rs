@@ -86,6 +86,8 @@ impl State {
             }
             if let Some(a) = h.accidental {
                 let sign = match a {
+                    -2 => "flat-flat",
+                    2 => "double-sharp",
                     -1 => "flat",
                     1 => "sharp",
                     _ => "natural",
@@ -238,6 +240,85 @@ fn add_voices(
 
 // Re-read one damaged stream of vocal notes. Only use an independent,
 // complete optical rhythm with a close pitch match to the original stream.
+fn diamond_line(
+    m: Node,
+    row: &Row,
+    state: &State,
+    bounds: (usize, usize),
+) -> Option<crate::reconcile::Edit> {
+    if !row
+        .stemmed
+        .iter()
+        .any(|n| n.head.diamond && n.head.x > bounds.0 as f64 && n.head.x < bounds.1 as f64)
+    {
+        return None;
+    }
+    let events =
+        crate::native::vocal_events(row, bounds, state.centers[0]?, state.meter?, state.fifths)?;
+    if events.iter().filter(|e| e.symbol == '◇').count() < 2
+        || events.iter().any(|e| e.pitch.is_some() && e.symbol != '◇')
+    {
+        return None;
+    }
+    let elements: Vec<_> = m.children().filter(Node::is_element).collect();
+    let start = elements.iter().position(|n| n.has_tag_name("note"))?;
+    let end = elements
+        .iter()
+        .rposition(|n| n.has_tag_name("note") || n.has_tag_name("backup"))?;
+    let mut old = vec![];
+    let mut directions = String::new();
+    let raw = m.document().input_text();
+    for (i, &n) in elements[start..=end].iter().enumerate() {
+        match n.tag_name().name() {
+            "direction" if old.is_empty() => directions.push_str(&raw[n.range()]),
+            "backup" if i + start == end => {}
+            "note"
+                if !n.descendants().any(|c| {
+                    matches!(c.tag_name().name(), "tie" | "tuplet" | "grace" | "chord")
+                }) =>
+            {
+                if crate::split::pitch(n) >= 0 {
+                    old.push(n);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut xml = String::new();
+    let mut matched = 0usize;
+    for e in events {
+        let ticks = e.duration.checked_mul(state.divisions?)?;
+        if !ticks.is_multiple_of(24) {
+            return None;
+        }
+        if e.pitch.is_some() {
+            xml.push_str(&std::mem::take(&mut directions));
+        }
+        let mut s = String::new();
+        crate::musicxml::note(&mut s, &e, 1, 1, false, 3, ticks / 24);
+        if let Some(&n) = old.get(matched)
+            && e.pitch == Some(crate::split::pitch(n))
+        {
+            matched += 1;
+            let pos = s.rfind("</note>")?;
+            for child in n
+                .children()
+                .rev()
+                .filter(|n| n.has_tag_name("lyric") || n.has_tag_name("notations"))
+            {
+                s.insert_str(pos, &raw[child.range()]);
+            }
+        }
+        xml.push_str(&s);
+    }
+    (matched == old.len()).then(|| {
+        (
+            elements[start].range().start..elements[end].range().end,
+            xml,
+        )
+    })
+}
+
 fn vocal_line(
     m: Node,
     row: &Row,
@@ -608,6 +689,17 @@ pub fn restore(
                 {
                     edits.push(edit);
                     log.push(json!({"action":"spoken rhythm from scan","page":page.page,"measure":measure,"part_index":part_idx+1,"check":"solo assignment, ties and playback"}));
+                    continue;
+                }
+                if total == 6
+                    && parts.len() == 5
+                    && part_idx < 4
+                    && rows.len() == 1
+                    && let Some(edit) =
+                        diamond_line(m, &rows[0], &state, (left, system.bar_ends[j]))
+                {
+                    edits.push(edit);
+                    log.push(json!({"action":"diamond noteheads and rhythm from scan","measure":measure,"part_index":part_idx+1,"page":page.page,"check":"tuplets and lyrics"}));
                     continue;
                 }
                 if total == 6

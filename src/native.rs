@@ -35,6 +35,7 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
             pitches.insert(pitch, value);
         }
         Event {
+            symbol: if h.diamond { '◇' } else { ' ' },
             x: h.x,
             y: h.y,
             row: i,
@@ -256,6 +257,14 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
         && (cursor + sum <= m.length()
             || (i < 4
                 && cursor + sum > m.length()
+                && cursor + sum <= m.length() + 4
+                && m.events[from..]
+                    .iter()
+                    .filter(|e| e.dotted && e.duration == 3 * (cursor + sum - m.length()))
+                    .count()
+                    == 1)
+            || (i < 4
+                && cursor + sum > m.length()
                 && (cursor + sum - m.length()).is_multiple_of(4)
                 && (cursor + sum) * 2 <= m.length() * 3
                 && !rests.iter().any(|r| r.duration == 16)))
@@ -291,12 +300,16 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
     if i < 4
         && t == 0
         && cursor > m.length()
-        && m.events[from..].iter().filter(|n| n.dotted).count() == 1
+        && m.events[from..]
+            .iter()
+            .filter(|n| n.dotted && n.duration == 3 * (cursor - m.length()))
+            .count()
+            == 1
     {
         let excess = cursor - m.length();
         if let Some(e) = m.events[from..]
             .iter_mut()
-            .find(|e| e.dotted && e.duration == excess * 3 && e.duration <= 6)
+            .find(|e| e.dotted && e.duration == excess * 3 && e.duration <= 12)
         {
             let at = e.start;
             e.dotted = false;
@@ -310,10 +323,64 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
             cursor -= excess;
         }
     }
+    // A single cross at the end of a dotted-eighth beam can be missed
+    // between two conventional heads. Require a sixteenth-sized gap.
+    if i < 4 && t == 0 && cursor + 2 == m.length() {
+        let mut candidates = row
+            .crosses
+            .iter()
+            .filter(|c| c.x > m.left + row.gap && c.x < m.right - row.gap);
+        if let Some(c) = candidates.next()
+            && candidates.next().is_none()
+            && let Some((index, pair)) = m.events[from..].windows(2).enumerate().find(|(_, p)| {
+                p[0].pitch.is_some()
+                    && p[1].pitch.is_some()
+                    && p[0].dotted
+                    && p[0].duration == 6
+                    && c.x > p[0].x + 1.3 * row.gap
+                    && c.x < p[1].x - row.gap
+            })
+        {
+            let start = pair[1].start;
+            let pitch = staff.pitch(c.x, row.mid) + c.step;
+            let alter = m.events[from..]
+                .iter()
+                .rev()
+                .find(|e| e.start < start && e.pitch == Some(pitch))
+                .map_or_else(|| alter(step(pitch), m.fifths), |e| e.alter);
+            for e in &mut m.events[from..] {
+                if e.start >= start {
+                    e.start += 2;
+                }
+            }
+            m.events.insert(
+                from + index + 1,
+                Event {
+                    x: c.x,
+                    y: row.mid,
+                    row: i,
+                    lane: i,
+                    pitch: Some(pitch),
+                    symbol: '¿',
+                    start,
+                    duration: 2,
+                    alter,
+                    voice: moving,
+                    ..Default::default()
+                },
+            );
+            m.warnings.insert("check isolated cross notehead");
+            cursor += 2;
+        }
+    }
     if cursor > m.length()
         && i < 4
         && t == 0
-        && triplets(&mut m.events[from..], cursor - m.meter.0 * 32 / m.meter.1)
+        && triplets(
+            &mut m.events[from..],
+            cursor - m.meter.0 * 32 / m.meter.1,
+            &row.stemmed,
+        )
     {
         cursor = m.length();
     }
@@ -324,7 +391,7 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
     }
 }
 
-fn triplets(notes: &mut [Event], over: u32) -> bool {
+fn triplets(notes: &mut [Event], over: u32, heads: &[crate::heads::Stemmed]) -> bool {
     if !over.is_multiple_of(4) || notes.len() > 64 || notes.iter().any(|n| n.voice != 1) {
         return false;
     }
@@ -373,6 +440,12 @@ fn triplets(notes: &mut [Event], over: u32) -> bool {
                     confidence += 5;
                 }
                 if size == 3 {
+                    if slice[..2]
+                        .iter()
+                        .all(|e| heads.iter().any(|h| h.head.x == e.x && h.joins_next))
+                    {
+                        confidence += 14;
+                    }
                     let a = slice[1].x - slice[0].x;
                     let b = slice[2].x - slice[1].x;
                     confidence -= ((a + b) * 0.5).round().clamp(0., 30.) as i32;
@@ -571,6 +644,55 @@ fn overlapping_piano(m: &mut Measure) {
     }
 }
 
+// A self-contained optical reading for a damaged single-staff part.
+// Keep the same duration and tuplet decisions as standalone export.
+pub(crate) fn vocal_events(
+    row: &Row,
+    bounds: (usize, usize),
+    center: i32,
+    meter: (u32, u32),
+    fifths: i32,
+) -> Option<Vec<Event>> {
+    let clef = match center {
+        34 => '&',
+        27 => 'V',
+        22 => '?',
+        _ => return None,
+    };
+    let (left, right) = (bounds.0 as f64, bounds.1 as f64);
+    let mut m = Measure {
+        left,
+        right,
+        system: 0,
+        page: 0,
+        tick_scale: 1,
+        meter,
+        fifths,
+        rows: vec![Staff {
+            mid: row.mid,
+            gap: row.gap,
+            left,
+            right,
+            part: 0,
+            sub: 1,
+            clefs: vec![(0., clef)],
+        }],
+        events: vec![],
+        warnings: Default::default(),
+    };
+    lane(&mut m, row, 0);
+    scale_time(&mut m);
+    m.events.sort_by_key(|e| e.start);
+    let mut t = 0;
+    for n in &m.events {
+        if n.start != t || n.voice != 1 {
+            return None;
+        }
+        t += n.duration;
+    }
+    (t == m.length()).then_some(m.events)
+}
+
 fn scale_time(m: &mut Measure) {
     m.tick_scale = 3;
     let mut previous = BTreeMap::new();
@@ -738,6 +860,102 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
     Ok(())
 }
 
+// Resolve only arcs joining contiguous attacks in the same voice.
+// A tied accidental remains in force for the continuation, but must
+// not alter a later untied attack in the new bar.
+fn apply_ties(measures: &mut [Measure], rows: &[Row]) {
+    for (k, row) in rows.iter().take(6).enumerate() {
+        if rows.len() > 6 && k >= 4 {
+            break;
+        }
+        if row.tie_candidates.is_empty() {
+            continue;
+        }
+        for &(x, y, _) in &row.tie_candidates {
+            for lane in 0..6 {
+                let physical = if rows.len() == 4 {
+                    if lane < 4 { lane / 2 } else { lane - 2 }
+                } else {
+                    lane
+                };
+                if physical != k {
+                    continue;
+                }
+                let locate = |x: f64| {
+                    measures.iter().enumerate().find_map(|(i, m)| {
+                        if x <= m.left || x >= m.right {
+                            return None;
+                        }
+                        let idx = m
+                            .events
+                            .iter()
+                            .position(|e| e.row == lane && e.pitch.is_some() && e.x == x)?;
+                        Some((i, idx))
+                    })
+                };
+                let (Some((i, a)), Some((j, b))) = (locate(x), locate(y)) else {
+                    continue;
+                };
+                let left = &measures[i].events[a];
+                let right = &measures[j].events[b];
+                if left.pitch != right.pitch
+                    || left.voice != right.voice
+                    || left.tied_out
+                    || right.tied_in
+                    || (left.alter != right.alter && (right.explicit || i == j))
+                {
+                    continue;
+                }
+                let end = left.start + left.duration;
+                if !((i == j && end == right.start)
+                    || (j == i + 1 && end == measures[i].length() && right.start == 0))
+                {
+                    continue;
+                }
+                let alter = left.alter;
+                measures[i].events[a].tied_out = true;
+                measures[j].events[b].tied_in = true;
+                measures[j].events[b].alter = alter;
+            }
+        }
+    }
+}
+
+fn tie_across_systems(previous: &mut Measure, next: &mut Measure, prev_rows: &[Row], rows: &[Row]) {
+    for lane in 0..4 {
+        let physical = |size| if size == 4 { lane / 2 } else { lane };
+        let (Some((x, out)), Some((y, inc))) = (
+            prev_rows[physical(prev_rows.len())].outgoing_arc,
+            rows[physical(rows.len())].incoming_arc,
+        ) else {
+            continue;
+        };
+        if out < 0.63 || inc < 0.52 {
+            continue;
+        }
+        let length = previous.length();
+        let Some(a) = previous.events.iter_mut().find(|e| {
+            e.row == lane
+                && e.x == x
+                && e.pitch.is_some()
+                && e.start + e.duration == length
+                && !e.tied_out
+        }) else {
+            continue;
+        };
+        let Some(b) = next.events.iter_mut().find(|e| {
+            e.row == lane && e.x == y && e.pitch == a.pitch && e.start == 0 && !e.tied_in
+        }) else {
+            continue;
+        };
+        if a.alter == b.alter || !b.explicit {
+            a.tied_out = true;
+            b.tied_in = true;
+            b.alter = a.alter;
+        }
+    }
+}
+
 fn read(
     pages: &[Layout],
     meter: (u32, u32),
@@ -751,6 +969,7 @@ fn read(
     let mut canceled = false;
     let mut measures = vec![];
     let mut replacements = vec![];
+    let mut last_rows = None;
     ensure!(
         meter.1 <= 32,
         "The standalone reader supports meters up to a 32nd-note unit"
@@ -772,6 +991,7 @@ fn read(
             );
             let rows = &page.staves[s.first_staff - 1..s.last_staff];
             let condensed = rows.len() == 4;
+            let system_start = measures.len();
             let mut left = 0.;
             for (j, &x) in s.bar_ends.iter().enumerate() {
                 if canceled && j == 0 {
@@ -906,6 +1126,14 @@ fn read(
                 measures.push(m);
                 left = right;
             }
+            apply_ties(&mut measures[system_start..], rows);
+            let (before, after) = measures.split_at_mut(system_start);
+            if let (Some(prev), Some(last), Some(first)) =
+                (last_rows, before.last_mut(), after.first_mut())
+            {
+                tie_across_systems(last, first, prev, rows);
+            }
+            last_rows = Some(rows);
             canceled = s.trailing_cancellation;
         }
     }
@@ -999,9 +1227,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        assert!(triplets(&mut notes, 4));
+        assert!(triplets(&mut notes, 4, &[]));
         assert!(notes[..3].iter().all(|n| n.triplet));
         assert!(notes[3..].iter().all(|n| !n.triplet));
-        assert!(!triplets(&mut notes, 2));
+        assert!(!triplets(&mut notes, 2, &[]));
     }
 }
