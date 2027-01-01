@@ -17,6 +17,7 @@ pub struct Layout {
 
 #[derive(Serialize, Debug)]
 pub struct System {
+    pub left_bar: Option<usize>,
     pub first_staff: usize,
     pub last_staff: usize,
     pub bar_ends: Vec<usize>,
@@ -61,6 +62,7 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
     let mut groups = vec![];
     let mut first = 0;
     let mut ends = vec![];
+    let mut left_bar = None;
     for (i, pair) in rows.windows(2).enumerate() {
         let lines = strokes(pixels, width, &pair[0], &pair[1]);
         let left = lines.first().copied().filter(|&x| x < width / 3);
@@ -77,10 +79,12 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
                 }
             }
             if bars.len() >= ends.len() {
+                left_bar = Some(x);
                 ends = bars;
             }
         } else {
             groups.push(System {
+                left_bar: left_bar.take(),
                 first_staff: first + 1,
                 last_staff: i + 1,
                 bar_ends: std::mem::take(&mut ends),
@@ -94,6 +98,7 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
     }
     if first < rows.len() {
         groups.push(System {
+            left_bar,
             first_staff: first + 1,
             last_staff: rows.len(),
             bar_ends: ends,
@@ -191,6 +196,8 @@ pub struct Row {
     pub crosses: Vec<crate::heads::Cross>,
     pub stemmed: Vec<crate::heads::Stemmed>,
     pub rests: Vec<crate::heads::Rest>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub measure_rests: Vec<f64>,
 }
 #[derive(Serialize)]
 struct Pair {
@@ -310,6 +317,7 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
             crosses: vec![],
             stemmed: vec![],
             rests: vec![],
+            measure_rests: vec![],
         });
     }
     staves.sort_by(|a, b| a.mid.total_cmp(&b.mid));
@@ -455,6 +463,34 @@ fn rotate(mut pixels: Vec<u8>, width: usize, rotation: i64) -> (Vec<u8>, usize) 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn measure_rest_hangs_from_fourth_line() {
+        let mut image = vec![255; 640 * 240];
+        for mid in [60, 170] {
+            for y in [mid - 32, mid - 16, mid, mid + 16, mid + 32] {
+                image[y * 640 + 20..y * 640 + 620].fill(0);
+            }
+        }
+        for y in 44..53 {
+            image[y * 640 + 310..y * 640 + 330].fill(0);
+        }
+        for y in 162..171 {
+            image[y * 640 + 310..y * 640 + 330].fill(0);
+        }
+        let preview: Vec<_> = image
+            .as_chunks::<640>()
+            .0
+            .iter()
+            .step_by(2)
+            .flat_map(|r| r.iter().step_by(2).copied())
+            .collect();
+        let mut pg = super::layout(1, &preview, 320);
+        crate::heads::detect(&mut pg, &image, 640);
+        assert_eq!(pg.staves.len(), 2);
+        assert_eq!(pg.staves[0].measure_rests.len(), 1);
+        assert!((pg.staves[0].measure_rests[0] - 160.).abs() < 2.);
+        assert!(pg.staves[1].measure_rests.is_empty());
+    }
+    #[test]
     fn alternative_piano_starts_in_second_bar() {
         let mut image = vec![255; 640 * 720];
         for (i, gap) in [8, 8, 8, 8, 6, 6, 8, 8].into_iter().enumerate() {
@@ -465,6 +501,7 @@ mod tests {
         }
         let mut pg = super::layout(1, &image, 640);
         pg.systems = vec![super::System {
+            left_bar: None,
             first_staff: 1,
             last_staff: 8,
             bar_ends: vec![320, 620],

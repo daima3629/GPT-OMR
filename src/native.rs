@@ -55,6 +55,29 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
     };
     let mut held: Vec<_> = row.whole_heads.iter().filter(|h| in_bar(h)).collect();
     let mut notes: Vec<_> = row.stemmed.iter().filter(|n| in_bar(&n.head)).collect();
+    if notes.is_empty()
+        && held.is_empty()
+        && !row
+            .crosses
+            .iter()
+            .any(|n| n.x > m.left && n.x < m.right && (m.left > 0. || n.x > 0.65 * m.right))
+        && let Some(&x) = row.measure_rests.iter().find(|&&x| {
+            let ratio = (x - m.left) / (m.right - m.left);
+            (0.30..=0.90).contains(&ratio) && x < m.right - 1.4 * row.gap
+        })
+    {
+        m.events.push(Event {
+            symbol: '!',
+            x,
+            y: row.mid,
+            row: i,
+            lane: i,
+            voice: 1,
+            duration: m.length(),
+            ..Default::default()
+        });
+        return;
+    }
     let dotted_whole = m.length() == 48 && held.iter().any(|h| h.whole_dot);
     if !held.is_empty() && m.meter.0 != m.meter.1 && !dotted_whole {
         m.warnings.insert("whole note duration needs review");
@@ -578,10 +601,18 @@ fn compound_columns(m: &mut Measure, rows: &[Row]) {
     let mut xs: Vec<_> = rows
         .iter()
         .flat_map(|row| {
-            row.stemmed
-                .iter()
-                .map(|n| n.head.x)
-                .chain(row.rests.iter().map(|r| r.x))
+            row.stemmed.iter().map(|n| n.head.x).chain(
+                row.rests
+                    .iter()
+                    .filter(|r| {
+                        r.duration != 16
+                            || !row
+                                .stemmed
+                                .iter()
+                                .any(|n| n.beams > 0 && (n.head.x - r.x).abs() < 1.45 * gap)
+                    })
+                    .map(|r| r.x),
+            )
         })
         .filter(|&x| x > m.left + 0.6 * gap && x < m.right - 0.6 * gap)
         .collect();
@@ -661,6 +692,38 @@ fn compound_columns(m: &mut Measure, rows: &[Row]) {
                     n.duration = 16.min(span.next_power_of_two() / 2);
                     n.dotted = false;
                 }
+            }
+        }
+        // A misread flag can make an otherwise complete set of printed
+        // rests exceed the meter. Restore only rests on unoccupied columns.
+        let source = &rows[if rows.len() == 4 {
+            if row < 4 { row / 2 } else { row - 2 }
+        } else {
+            row
+        }];
+        for r in &source.rests {
+            if r.dotted || !matches!(r.duration, 4 | 8) {
+                continue;
+            }
+            let Some(k) = cols.iter().position(|&u| (u - r.x).abs() < gap * 0.7) else {
+                continue;
+            };
+            let start = k as u32 * 4;
+            if start + r.duration <= end
+                && !m.events.iter().any(|a| {
+                    a.lane == row && a.start < start + r.duration && a.start + a.duration > start
+                })
+            {
+                m.events.push(Event {
+                    row,
+                    lane: row,
+                    x: r.x,
+                    y: source.mid,
+                    voice: 1,
+                    start,
+                    duration: r.duration,
+                    ..Default::default()
+                });
             }
         }
         m.warnings.insert("check alignment to accompaniment");
@@ -1206,6 +1269,19 @@ fn separate(m: &mut Measure, source: &Row) -> [Row; 2] {
     upper.stemmed.retain(|n| inside(n.head.x));
     upper.whole_heads.retain(|n| inside(n.x));
     upper.rests.retain(|n| inside(n.x));
+    // A beam passing along the middle line can resemble a half rest.
+    // An actual rest cannot begin inside the first beamed notehead.
+    upper.rests.retain(|r| {
+        r.duration != 16
+            || !upper.stemmed.windows(2).any(|p| {
+                p[0].beams > 0
+                    && p[1].beams > 0
+                    && p[0].up == p[1].up
+                    && r.x > p[0].head.x
+                    && r.x - p[0].head.x < 1.45 * gap
+                    && p[1].head.x > r.x + gap
+            })
+    });
     let mut lower = upper.clone();
     let up = upper.stemmed.iter().filter(|n| n.up).count();
     let down = upper.stemmed.len() - up;
@@ -1223,8 +1299,24 @@ fn separate(m: &mut Measure, source: &Row) -> [Row; 2] {
             m.warnings.insert("assumed vocal unison");
         }
     }
+    // A single line changes stem direction at the middle line. Only
+    // infer unison when the pitches explain every change, the attacks
+    // are clearly separated and there are no double stems.
+    let melodic = up > 0
+        && down > 0
+        && upper.stemmed.len() >= 3
+        && upper.whole_heads.is_empty()
+        && upper
+            .stemmed
+            .iter()
+            .all(|n| !n.both_stems && n.up == (n.head.step < 0))
+        && upper
+            .stemmed
+            .windows(2)
+            .all(|p| p[1].head.x - p[0].head.x > 1.4 * gap);
     if (up > 0
         && down > 0
+        && !melodic
         && !upper
             .stemmed
             .windows(2)

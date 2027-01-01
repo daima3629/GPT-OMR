@@ -633,6 +633,20 @@ impl Raster<'_> {
             raw.max(self.whole_score(x, y, g, 1.28) - 0.05)
         }
     }
+    fn wide_whole(&self, x: f64, y: f64, g: f64) -> f64 {
+        let sample = |a: f64, b: f64| (self.ink(x + a * g, y + b * g) * 1.22).min(1.);
+        let mut score = 0.;
+        for s in [-1., 1.] {
+            for h in [-0.27, -0.19, 0.19, 0.27] {
+                score += sample(s * 0.62, h) + sample(s * 0.70, h) + 1.
+                    - sample(s * 0.13 + h * 0.28, h)
+                    + 1.
+                    - sample(s * 1.05, h);
+            }
+            score += sample(0., s * 0.51) + sample(s * 0.3, s * 0.48);
+        }
+        score / 36.
+    }
     fn whole_score(&self, x: f64, y: f64, g: f64, contrast: f64) -> f64 {
         let sample = |dx: f64, dy: f64| (contrast * self.ink(x + dx * g, y + dy * g)).min(1.);
         // Two thick side walls and a slanted, hollow interior. Ignore the
@@ -1107,7 +1121,40 @@ impl Raster<'_> {
         (dark + white) / 24.
     }
 
+    // Some fonts have a wider oval with a thin rim near the stem.
+    fn wide_half(&self, x: f64, y: f64, g: f64) -> f64 {
+        let mut score = 0.;
+        for s in [-1., 1.] {
+            let ink = |a: f64, b: f64| self.ink(x + s * a * g, y + s * b * g);
+            for (a, b) in [
+                (-0.47, -0.13),
+                (-0.36, -0.23),
+                (-0.23, -0.31),
+                (-0.08, -0.4),
+                (0.12, -0.46),
+                (0.31, -0.48),
+            ] {
+                score += ink(a, b);
+            }
+            for (a, b) in [
+                (0.06, -0.17),
+                (0.18, -0.21),
+                (0.28, -0.24),
+                (0.39, -0.21),
+                (-0.53, -0.36),
+                (-0.78, -0.2),
+                (0.82, -0.23),
+            ] {
+                score += 1. - ink(a, b);
+            }
+        }
+        score / 26.
+    }
+
     fn dot(&self, x: f64, y: f64, g: f64, step: i32) -> bool {
+        self.dot_size(x, y, g, step, true)
+    }
+    fn dot_size(&self, x: f64, y: f64, g: f64, step: i32, large: bool) -> bool {
         let cy = if step % 2 == 0 { y - 0.5 * g } else { y };
         [-0.08, 0., 0.08].into_iter().any(|offset| {
             (8..=20).any(|i| {
@@ -1119,10 +1166,56 @@ impl Raster<'_> {
                     core += self.ink(cx + s * g * 0.08, cy) + self.ink(cx, cy + s * g * 0.08);
                     surround += self.ink(cx + s * g * 0.26, cy) + self.ink(cx, cy + s * g * 0.26);
                 }
-                core > 2.92 && surround < 0.85
+                (core > 2.92 && surround < 0.85)
+                    || (large
+                        && core > 3.35
+                        && i >= 10
+                        && [-0.25, 0.25].into_iter().all(|u| {
+                            [-0.25, 0.25]
+                                .into_iter()
+                                .all(|v| self.ink(cx + u * g, cy + v * g) < 0.36)
+                        })
+                        && [-1., 1.]
+                            .into_iter()
+                            .map(|s| {
+                                self.ink(cx + s * g * 0.35, cy) + self.ink(cx, cy + s * g * 0.35)
+                            })
+                            .sum::<f64>()
+                            < 0.64)
             })
         })
     }
+    // The whole rest hangs below the fourth line. Check both sides of
+    // the rectangle as well as the white space above and below it.
+    fn measure_rests(&self, row: &Row, scale: f64) -> Vec<f64> {
+        let track = self.track(row, scale);
+        let mut centers = Vec::new();
+        for px in 0..self.width {
+            let f = (px % 64) as f64 / 64.;
+            let (a, b) = track[px / 64];
+            let (c, d) = track[px / 64 + 1];
+            let g = b + f * (d - b);
+            let mid = a + f * (c - a);
+            let x = px as f64;
+            let ink = |dx: f64, dy: f64| self.ink(x + dx * g, mid + dy * g);
+            if ink(0., -0.72) < 0.6 || centers.last().is_some_and(|p: &f64| x - p * scale < g) {
+                continue;
+            }
+            if [-0.45, 0., 0.45].iter().all(|&dx| {
+                ink(dx, -0.78) > 0.55
+                    && ink(dx, -0.62) > 0.55
+                    && ink(dx, -1.3) < 0.25
+                    && ink(dx, -0.24) < 0.25
+            }) && [-0.83, 0.83]
+                .iter()
+                .all(|&dx| ink(dx, -0.72) < 0.25 && ink(dx, -0.55) < 0.25)
+            {
+                centers.push(x / scale);
+            }
+        }
+        centers
+    }
+
     fn rests(&self, row: &Row, scale: f64) -> Vec<Rest> {
         let track = self.track(row, scale);
         let mut candidates = vec![];
@@ -1141,14 +1234,31 @@ impl Raster<'_> {
                     && x - p[0].head.x * scale > 1.6 * g
                     && p[1].head.x * scale - x > 1.6 * g
             });
+            let lowered = row.stemmed.windows(2).any(|p| {
+                p[0].beams > 0
+                    && p[1].beams > 0
+                    && p[0].up
+                    && p[1].up
+                    && x - p[0].head.x * scale > 1.6 * g
+                    && p[1].head.x * scale - x > 1.6 * g
+            });
+            let high_quarter =
+                self.ink(x, mid - 1.36 * g) > 0.35 && self.ink(x - 0.29 * g, mid - 0.27 * g) > 0.26;
             if !raised
+                && !high_quarter
+                && !lowered
                 && self.ink(x, mid - g * 0.23) < 0.25
                 && self.ink(x - g * 0.4, mid - g * 0.48) < 0.25
             {
                 continue;
             }
-            for v in [-0.06, 0., 0.06, -2.06, -2., -1.94] {
-                if v < -1. && !raised {
+            for v in [
+                -0.06_f64, 0., 0.06, -2.06, -2., -1.94, 0.94, 1., 1.06, 1.94, 2., 2.06, -1.06, -1.,
+                -0.94,
+            ] {
+                let quarter_only = (-1.5..-0.5).contains(&v);
+                if (v < -1.5 && !raised) || (v > 0.5 && !lowered) || (quarter_only && !high_quarter)
+                {
                     continue;
                 }
                 let y = mid + g * v;
@@ -1172,7 +1282,7 @@ impl Raster<'_> {
                         });
                     }
                 };
-                if ink(-0.4, -0.47) > 0.45 && ink(0., 0.44) > 0.32 {
+                if !quarter_only && ink(-0.4, -0.47) > 0.45 && ink(0., 0.44) > 0.32 {
                     test(
                         4,
                         &[
@@ -1201,7 +1311,7 @@ impl Raster<'_> {
                         ],
                     );
                 }
-                if v < -1. {
+                if v.abs() > 0.5 && !quarter_only {
                     continue;
                 }
                 if ink(0., -0.36) > 0.5 && ink(-0.29, 0.73) > 0.37 {
@@ -1236,7 +1346,11 @@ impl Raster<'_> {
                         ],
                     );
                 }
-                if ink(0., -0.21) > 0.7 && ink(-0.56, -0.22) > 0.5 && ink(0.56, -0.22) > 0.5 {
+                if !quarter_only
+                    && ink(0., -0.21) > 0.7
+                    && ink(-0.56, -0.22) > 0.5
+                    && ink(0.56, -0.22) > 0.5
+                {
                     test(
                         16,
                         &[
@@ -1310,7 +1424,11 @@ impl Raster<'_> {
                             }
                         }
                         if old {
-                            let score = self.steep(x + u, y + g * v, g);
+                            let score = self.steep(x + u, y + g * v, g).max(self.wide_half(
+                                x + u,
+                                y + g * v,
+                                g,
+                            ));
                             if score > best.0 {
                                 best = (score, true, x + u, y + g * v);
                             }
@@ -1486,7 +1604,7 @@ impl Raster<'_> {
                         }
                     }
                 }
-                if best.0 > 0.55 && best.0 < 0.925 && self.dot(x, y, gap, step) {
+                if best.0 > 0.55 && best.0 < 0.925 && self.dot_size(x, y, gap, step, false) {
                     for dx in [-1., 0., 1.] {
                         for dy in [-0.12, 0., 0.12] {
                             let sample =
@@ -1507,8 +1625,28 @@ impl Raster<'_> {
                         }
                     }
                 }
+                let mut wide = false;
+                if best.0 < 0.925
+                    && self.ink(x - 0.63 * gap, y - 0.21 * gap) > 0.55
+                    && self.ink(x + 0.63 * gap, y + 0.21 * gap) > 0.55
+                {
+                    for dx in [-1., 0., 1.] {
+                        for dy in [-0.08, 0., 0.08] {
+                            let score = self.wide_whole(x + dx, y + dy * gap, gap);
+                            if score > 0.93
+                                && score > best.0
+                                && (self.dot(x + dx, y + dy * gap, gap, step)
+                                    || (step % 2 == 0
+                                        && self.dot(x + dx, y + (dy + 1.) * gap, gap, step)))
+                            {
+                                best = (score, x + dx, y + dy * gap);
+                                wide = true;
+                            }
+                        }
+                    }
+                }
                 if best.0 > 0.74 {
-                    let dotted = self.dot(best.1, best.2, gap, step);
+                    let dotted = wide || self.dot(best.1, best.2, gap, step);
                     matches.push(Head {
                         diamond: false,
                         whole_dot: dotted,
@@ -1674,6 +1812,7 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
             if right { 15 } else { 10 },
         );
         row.rests = raster.rests(row, scale);
+        row.measure_rests = raster.measure_rests(row, scale);
         if !bottom && !right {
             let mut diamonds = raster.diamonds(row, scale);
             // A beam passing over the middle staff line can mimic a
@@ -1697,6 +1836,14 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
     for s in &mut layout.systems {
         if matches!(s.last_staff + 1 - s.first_staff, 4 | 6 | 8) {
             let rows = &mut layout.staves[s.first_staff - 1..s.last_staff];
+            // The curl of a treble clef and the loop of a flat can look
+            // like hollow heads. Use the system bar to bound this region.
+            if let Some(left) = s.left_bar {
+                for row in rows.iter_mut() {
+                    row.whole_heads
+                        .retain(|h| h.x > left as f64 + 4.5 * row.gap);
+                }
+            }
             discard_duplicate_heads(rows);
             for k in rows.len() - 2..rows.len() {
                 rows[k].clef_changes = raster.changes(&rows[k], scale);
@@ -1713,8 +1860,9 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
                 if let Some((meter, at)) = symbol {
                     let margin = if meter.0 >= 10 { 1.55 } else { 0.85 };
                     for row in rows.iter_mut() {
-                        row.whole_heads
-                            .retain(|n| (n.x - at).abs() > margin * row.gap);
+                        row.whole_heads.retain(|n| {
+                            (n.x - at).abs() > margin * row.gap && (left != 0 || n.x > at)
+                        });
                         row.stemmed
                             .retain(|n| (n.head.x - at).abs() > margin * row.gap);
                         row.rests.retain(|n| (n.x - at).abs() > margin * row.gap);
@@ -1790,6 +1938,30 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_dot_needs_a_clear_margin() {
+        let mut pixels = vec![255; 100 * 100];
+        for y in 45i32..=55 {
+            for x in 69i32..=79 {
+                if (x - 74).pow(2) + (y - 50).pow(2) <= 25 {
+                    pixels[(100 * y + x) as usize] = 0;
+                }
+            }
+        }
+        let dot_detected = |data: &[u8]| {
+            Raster {
+                data,
+                width: 100,
+                height: 100,
+            }
+            .dot(50., 50., 20., 1)
+        };
+        assert!(dot_detected(&pixels));
+        for y in 10..90 {
+            pixels[y * 100 + 72..y * 100 + 77].fill(0);
+        }
+        assert!(!dot_detected(&pixels));
+    }
     #[test]
     fn open_head_not_filled_or_staff_lines() {
         for filled in [false, true] {
