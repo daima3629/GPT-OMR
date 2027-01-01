@@ -1,4 +1,4 @@
-//! Standalone experimental reader for regular six-staff choir systems.
+//! Standalone experimental reader for regular four- or six-staff choir systems.
 //! The scan interpreter and vector reader share the same MusicXML writer.
 use crate::{
     heads::Head,
@@ -178,6 +178,28 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
         }
         cursor += sum;
     }
+    if i < 4
+        && t == 0
+        && cursor > m.length()
+        && m.events[from..].iter().filter(|n| n.dotted).count() == 1
+    {
+        let excess = cursor - m.length();
+        if let Some(e) = m.events[from..]
+            .iter_mut()
+            .find(|e| e.dotted && e.duration == excess * 3 && e.duration <= 6)
+        {
+            let at = e.start;
+            e.dotted = false;
+            e.duration -= excess;
+            for n in &mut m.events[from..] {
+                if n.start > at {
+                    n.start -= excess;
+                }
+            }
+            m.warnings.insert("check isolated dot");
+            cursor -= excess;
+        }
+    }
     if cursor > m.length()
         && i < 4
         && t == 0
@@ -266,6 +288,107 @@ fn triplets(notes: &mut [Event], over: u32) -> bool {
     true
 }
 
+// In compound time, an accompaniment often marks every subdivision.
+// Use the actual printed columns, not a constant pixel width per beat.
+// Skip sparse or irregular bars and leave complete rhythms intact.
+fn compound_columns(m: &mut Measure, rows: &[Row]) {
+    let (beats, unit) = m.meter;
+    if unit != 8 || !beats.is_multiple_of(3) || beats < 6 || m.events.iter().any(|e| e.triplet) {
+        return;
+    }
+    let gap = rows[0].gap;
+    let mut xs: Vec<_> = rows
+        .iter()
+        .flat_map(|row| {
+            row.stemmed
+                .iter()
+                .map(|n| n.head.x)
+                .chain(row.rests.iter().map(|r| r.x))
+        })
+        .filter(|&x| x > m.left + 0.6 * gap && x < m.right - 0.6 * gap)
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    let mut cols = Vec::new();
+    let mut points = xs.as_slice();
+    while let Some(&x) = points.first() {
+        let n = points.iter().take_while(|&&v| v - x < 1.34 * gap).count();
+        cols.push(points[n / 2]);
+        points = &points[n..];
+    }
+    if cols.len() != beats as usize {
+        return;
+    }
+    let mean = (cols[cols.len() - 1] - cols[0]) / (beats - 1) as f64;
+    if cols
+        .windows(2)
+        .any(|p| !(0.54 * mean..1.85 * mean).contains(&(p[1] - p[0])))
+    {
+        return;
+    }
+    for row in 0..m.rows.len() {
+        let mut ids: Vec<_> = m
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.row == row)
+            .map(|(i, _)| i)
+            .collect();
+        if ids.is_empty()
+            || ids
+                .iter()
+                .any(|&i| m.events[i].voice != 1 || m.events[i].duration >= 32)
+        {
+            continue;
+        }
+        ids.sort_by_key(|&i| m.events[i].start);
+        let last = &m.events[*ids.last().unwrap()];
+        if last.start + last.duration == m.length() {
+            continue;
+        }
+        let Some(ticks) = ids
+            .iter()
+            .map(|&i| {
+                let x = m.events[i].x;
+                cols.iter()
+                    .position(|&u| (u - x).abs() < gap * 1.35)
+                    .map(|k| k as u32 * 4)
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if ids.windows(2).zip(ticks.windows(2)).any(|(p, t)| {
+            t[0] > t[1] || (t[0] == t[1]) != (m.events[p[0]].start == m.events[p[1]].start)
+        }) {
+            continue;
+        }
+        let end = m.length();
+        for (k, &i) in ids.iter().enumerate() {
+            let n = &mut m.events[i];
+            n.start = ticks[k];
+            let next = ticks[k + 1..]
+                .iter()
+                .find(|&&t| t > n.start)
+                .copied()
+                .unwrap_or(end);
+            let span = next - n.start;
+            if span < n.duration
+                || (span == 4 && n.duration == 2)
+                || (span == 12 && n.duration == 8 && n.start.is_multiple_of(12))
+            {
+                if matches!(span, 4 | 8 | 12 | 16 | 24) {
+                    n.duration = span;
+                    n.dotted = matches!(span, 12 | 24);
+                } else if span < n.duration {
+                    n.duration = 16.min(span.next_power_of_two() / 2);
+                    n.dotted = false;
+                }
+            }
+        }
+        m.warnings.insert("check alignment to accompaniment");
+    }
+}
+
 fn scale_time(m: &mut Measure) {
     m.tick_scale = 3;
     let mut previous = BTreeMap::new();
@@ -330,6 +453,71 @@ fn align_attacks(m: &mut Measure) {
         }
     }
 }
+// A printed SA or TB staff may change between chords and independently
+// stemmed lines from one measure to the next. Split before fitting rhythms.
+fn separate(m: &mut Measure, source: &Row) -> [Row; 2] {
+    let gap = source.gap;
+    let inside = |x: f64| x > m.left + 0.55 * gap && x < m.right - 0.55 * gap;
+    let mut upper = source.clone();
+    upper.stemmed.retain(|n| inside(n.head.x));
+    upper.whole_heads.retain(|n| inside(n.x));
+    upper.rests.retain(|n| inside(n.x));
+    let mut lower = upper.clone();
+    let up = upper.stemmed.iter().filter(|n| n.up).count();
+    let down = upper.stemmed.len() - up;
+    if !upper.whole_heads.is_empty() {
+        if upper.whole_heads.len() >= 2 {
+            upper.whole_heads.sort_by_key(|n| std::cmp::Reverse(n.step));
+            lower.whole_heads = upper.whole_heads.split_off(1);
+        } else if up + down > 0 {
+            if up > down {
+                upper.whole_heads.clear()
+            } else {
+                lower.whole_heads.clear()
+            }
+        } else {
+            m.warnings.insert("assumed vocal unison");
+        }
+    }
+    if (up > 0
+        && down > 0
+        && !upper
+            .stemmed
+            .windows(2)
+            .any(|p| p[1].head.x - p[0].head.x < 0.55 * gap && p[0].up == p[1].up))
+        || (up + down > 0 && source.whole_heads.iter().any(|n| inside(n.x)))
+    {
+        upper.stemmed.retain(|n| n.up || n.both_stems);
+        lower.stemmed.retain(|n| !n.up || n.both_stems);
+        m.warnings.insert("check independently stemmed voices");
+    } else {
+        let notes = std::mem::take(&mut upper.stemmed);
+        lower.stemmed.clear();
+        let mut group = notes.as_slice();
+        while let Some(first) = group.first() {
+            let count = group
+                .iter()
+                .take_while(|n| n.head.x - first.head.x < 0.6 * gap)
+                .count();
+            let chord = &group[..count];
+            if count == 1 {
+                m.warnings.insert("assumed vocal unison");
+            }
+            if count > 2 {
+                m.warnings.insert("more than two vocal pitches");
+            }
+            upper
+                .stemmed
+                .push(*chord.iter().max_by_key(|n| n.head.step).unwrap());
+            lower
+                .stemmed
+                .push(*chord.iter().min_by_key(|n| n.head.step).unwrap());
+            group = &group[count..];
+        }
+    }
+    [upper, lower]
+}
+
 pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path) -> Result<()> {
     let mut fifths = initial.unwrap_or_default();
     let mut current = meter;
@@ -346,12 +534,13 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
         );
         for (idx, s) in page.systems.iter().enumerate() {
             ensure!(
-                s.last_staff + 1 - s.first_staff == 6 && !s.bar_ends.is_empty(),
-                "Expected six staves and visible barlines on page {}, system {}",
+                matches!(s.last_staff + 1 - s.first_staff, 4 | 6) && !s.bar_ends.is_empty(),
+                "Expected four or six staves and visible barlines on page {}, system {}",
                 page.page,
                 idx + 1
             );
             let rows = &page.staves[s.first_staff - 1..s.last_staff];
+            let condensed = rows.len() == 4;
             let mut left = 0.;
             for (j, &x) in s.bar_ends.iter().enumerate() {
                 if !measures.is_empty()
@@ -375,9 +564,19 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
                     right,
                     events: vec![],
                     warnings: Default::default(),
-                    rows: rows
-                        .iter()
-                        .enumerate()
+                    rows: (0..6)
+                        .map(|i| {
+                            (
+                                i,
+                                &rows[if !condensed {
+                                    i
+                                } else if i < 4 {
+                                    i / 2
+                                } else {
+                                    i - 2
+                                }],
+                            )
+                        })
                         .map(|(i, r)| Staff {
                             left,
                             right,
@@ -388,6 +587,7 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
                             clefs: vec![(
                                 0.,
                                 match i {
+                                    2 if condensed => '?',
                                     2 => 'V',
                                     3 => '?',
                                     5 if !r.treble_clef => '?',
@@ -397,9 +597,20 @@ pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path
                         })
                         .collect(),
                 };
-                for (i, row) in rows.iter().enumerate() {
-                    lane(&mut m, row, i);
+                if condensed {
+                    for (i, row) in rows[..2].iter().enumerate() {
+                        let [upper, lower] = separate(&mut m, row);
+                        lane(&mut m, &upper, i * 2);
+                        lane(&mut m, &lower, i * 2 + 1);
+                    }
+                    lane(&mut m, &rows[2], 4);
+                    lane(&mut m, &rows[3], 5);
+                } else {
+                    for (i, row) in rows.iter().enumerate() {
+                        lane(&mut m, row, i);
+                    }
                 }
+                compound_columns(&mut m, rows);
                 scale_time(&mut m);
                 align_attacks(&mut m);
                 measures.push(m);

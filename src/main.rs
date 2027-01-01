@@ -32,7 +32,7 @@ struct Args {
     /// Input PDF, or predicted MusicXML when using --reference.
     input: PathBuf,
     /// Experimental standalone recognition of fixed-layout SATB + piano JPEG scans.
-    #[arg(long,requires="meter",conflicts_with_all=["audiveris","refine","repair","reference","split_satb"])]
+    #[arg(long,conflicts_with_all=["audiveris","refine","repair","reference","split_satb"])]
     native: bool,
     /// Key signature for --native, from -7 (flats) to 7 (sharps).
     #[arg(long,requires="native",allow_hyphen_values=true,value_parser=clap::value_parser!(i32).range(-7..=7))]
@@ -141,7 +141,8 @@ fn main() -> Result<()> {
         if args.native {
             return native::run(
                 &scans,
-                args.meter.unwrap(),
+                args.meter.or_else(|| scans.first()?.systems.first()?.meters.first().copied().flatten())
+                    .context("Could not read initial time signature. Specify --meter, for example --meter 4/4")?,
                 args.fifths,
                 &args.out.join(format!("{name}.native.musicxml")),
             );
@@ -158,7 +159,7 @@ fn main() -> Result<()> {
             return backend::transcribe(&program, &doc, &scans, &args.out.join(name), args.meter);
         }
         println!(
-            "Scan layout only: {}. To transcribe, add --native --meter <TIME> or --audiveris <EXECUTABLE>.",
+            "Scan layout only: {}. To transcribe, add --native or --audiveris <EXECUTABLE>.",
             path.display()
         );
         return Ok(());

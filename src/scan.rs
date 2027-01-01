@@ -158,7 +158,7 @@ impl Layout {
         ))
     }
 }
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Row {
     pub mid: f64,
     pub gap: f64,

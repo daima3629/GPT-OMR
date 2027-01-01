@@ -330,6 +330,141 @@ fn rhythm_group(bar: &Bar, expected: u32) -> Option<(Vec<Edit>, &'static str)> {
     None
 }
 
+// A complete polyphonic accompaniment gives us a mapping between printed
+// attack columns and ticks, even when the rhythms on the two staves differ.
+fn columns(bar: &Bar, expected: u32) -> Option<Vec<(f64, u32)>> {
+    if extent(bar)? != expected {
+        return None;
+    }
+    let mut clock = 0u32;
+    let mut result = vec![];
+    for n in bar.m.children().filter(Node::is_element) {
+        match n.tag_name().name() {
+            "backup" => clock = clock.checked_sub(ticks(n)?)?,
+            "forward" => clock = clock.checked_add(ticks(n)?)?,
+            "note" if child(n, "chord").is_none() && child(n, "grace").is_none() => {
+                if let Some(u) = x(n)
+                    && !child(n, "rest").is_some_and(|r| r.attribute("measure") == Some("yes"))
+                {
+                    result.push((u, clock));
+                }
+                clock = clock.checked_add(ticks(n)?)?;
+            }
+            _ => {}
+        }
+    }
+    Some(result)
+}
+
+// Repair just one discrepancy, and only if every onset is independently
+// corroborated. Preserve a missing interval as a forward, not a new pitch.
+fn fit_columns(
+    bar: &Bar,
+    expected: u32,
+    anchors: &[(f64, u32)],
+) -> Option<(Vec<Edit>, &'static str)> {
+    if bar.div == 0
+        || bar.m.attribute("implicit") == Some("yes")
+        || extent(bar)? == expected
+        || bar
+            .m
+            .children()
+            .any(|n| n.has_tag_name("backup") || n.has_tag_name("forward"))
+        || bar
+            .notes
+            .iter()
+            .any(|&n| child(n, "grace").is_some() || child(n, "time-modification").is_some())
+    {
+        return None;
+    }
+    let mut groups: Vec<(u32, Vec<Node>)> = vec![];
+    for &n in &bar.notes {
+        if child(n, "chord").is_some() {
+            let (_, notes) = groups.last_mut()?;
+            if ticks(notes[0])? != ticks(n)? {
+                return None;
+            }
+            notes.push(n);
+        } else {
+            let px = x(n)?;
+            let mut votes = anchors
+                .iter()
+                .filter(|(u, _)| (u - px).abs() <= 5.)
+                .map(|&(_, t)| t);
+            let pos = votes.next()?;
+            if votes.any(|v| v != pos) {
+                return None;
+            }
+            groups.push((pos, vec![n]));
+        }
+    }
+    if groups.len() < 3 || groups[0].0 != 0 {
+        return None;
+    }
+    let mut fix = None;
+    for (idx, (at, notes)) in groups.iter().enumerate() {
+        let end = groups.get(idx + 1).map_or(expected, |g| g.0);
+        let span = end.checked_sub(*at)?;
+        let d = ticks(notes[0])?;
+        if d == span {
+            continue;
+        }
+        if fix.is_some() || span == 0 {
+            return None;
+        }
+        if span == d * 2
+            && d * 2 == bar.div
+            && idx + 1 < groups.len()
+            && child(notes[0], "beam").is_some()
+            && child(notes[0], "pitch").is_some()
+        {
+            let pos = notes.last()?.range().end;
+            fix = Some((
+                vec![(
+                    pos..pos,
+                    format!("<forward><duration>{d}</duration></forward>"),
+                )],
+                "gap between beamed notes",
+            ));
+        } else {
+            let (kind, dot) = match (
+                span.checked_mul(4)? / bar.div,
+                span.checked_mul(4)? % bar.div,
+            ) {
+                (1, 0) => ("16th", false),
+                (2, 0) => ("eighth", false),
+                (3, 0) => ("eighth", true),
+                (4, 0) => ("quarter", false),
+                (6, 0) => ("quarter", true),
+                (8, 0) => ("half", false),
+                (12, 0) => ("half", true),
+                _ => return None,
+            };
+            if span.max(d) > span.min(d) * 2 {
+                return None;
+            }
+            let mut edits = vec![];
+            for &note in notes {
+                let ty = child(note, "type")?;
+                let dur = child(note, "duration")?;
+                if child(note, "beam").is_some() && span >= bar.div {
+                    return None;
+                }
+                edits.push((dur.range(), format!("<duration>{span}</duration>")));
+                edits.push((
+                    ty.range(),
+                    format!("<type>{kind}</type>{}", if dot { "<dot/>" } else { "" }),
+                ));
+                for n in note.children().filter(|c| c.has_tag_name("dot")) {
+                    edits.push((n.range(), String::new()));
+                }
+            }
+            fix = Some((edits, "duration from aligned columns"));
+        }
+    }
+    fix
+}
+
 fn time_tag(m: Node, meter: (u32, u32)) -> Option<Edit> {
     let (b, u) = meter;
     let xml = format!("<time><beats>{b}</beats><beat-type>{u}</beat-type></time>");
@@ -411,9 +546,27 @@ pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> R
         let Some((beats, unit)) = meter else { continue };
         for (i, p) in parts.iter().enumerate() {
             let bar = &p[j];
-            let Some(length) = bar.length else { continue };
             let num = bar.div * 4 * beats;
             let expected = num / unit;
+            if unit == 8
+                && beats.is_multiple_of(3)
+                && bar.div > 0
+                && num.is_multiple_of(unit)
+                && extent(bar).is_some_and(|d| d.abs_diff(expected) <= bar.div && d != expected)
+            {
+                let anchors: Vec<_> = parts
+                    .iter()
+                    .filter(|q| q[j].div == bar.div)
+                    .filter_map(|q| columns(&q[j], expected))
+                    .flatten()
+                    .collect();
+                if let Some((changes, action)) = fit_columns(bar, expected, &anchors) {
+                    edits.extend(changes);
+                    log.push(json!({"action":action,"measure":j+1,"part_index":i+1,"check":"verify rhythm against scan"}));
+                    continue;
+                }
+            }
+            let Some(length) = bar.length else { continue };
             if length == expected || !num.is_multiple_of(unit) {
                 continue;
             }
@@ -467,6 +620,31 @@ mod tests {
         assert_eq!(super::refine(&xml, Some((6, 4)), &mut vec![]).unwrap(), xml);
     }
 
+    #[test]
+    fn compound_meter_can_align_chords_against_two_voices() {
+        let note = |x, d| {
+            format!(
+                r#"<note default-x="{x}"><pitch/><duration>{d}</duration><type>quarter</type></note>"#
+            )
+        };
+        let a = note(10, 2);
+        let b = note(30, 2);
+        let c = note(50, 1);
+        let chord = a.replace("<pitch/>", "<chord/><pitch/>");
+        let target = format!("{a}{chord}{b}{c}");
+        let source = format!("{}{}{}", note(10, 3), b, c);
+        let head = "<part><measure><attributes><divisions>2</divisions></attributes>";
+        let xml = format!(
+            "<score-partwise>{head}{target}</measure></part>{head}{source}<backup><duration>6</duration></backup>{source}</measure></part></score-partwise>"
+        );
+        let fixed = super::refine(&xml, Some((6, 8)), &mut vec![]).unwrap();
+        assert_eq!(fixed.matches("<dot/>").count(), 2);
+        let conflict = xml.replacen(&source, &format!("{a}{}{c}", note(30, 3)), 1);
+        assert_eq!(
+            super::refine(&conflict, Some((6, 8)), &mut vec![]).unwrap(),
+            conflict
+        );
+    }
     #[test]
     fn single_missing_beam_after_dotted_note() {
         let part = r#"<part><measure><attributes><divisions>4</divisions></attributes>

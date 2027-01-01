@@ -20,6 +20,7 @@ pub struct Stemmed {
     pub head: Head,
     pub open: bool,
     pub up: bool,
+    pub both_stems: bool,
     pub dotted: bool,
     pub stem_height: f64,
     pub beams: u32,
@@ -71,12 +72,38 @@ impl Raster<'_> {
                     let ink = |u: f64, v: f64| {
                         (self.ink(x + g * u, mid + g * (v + shift)) * 1.32).min(1.)
                     };
-                    if ink(0.33, 1.48) < 0.48 {
+                    if ink(0.33, 1.48).max(ink(0.55, 1.48)) < 0.48 {
                         continue;
                     }
                     let score = |points: &[(f64, f64)]| {
                         points.iter().map(|&(u, v)| ink(u, v)).sum::<f64>() / points.len() as f64
                     };
+                    // The 1 of a two-digit numerator has a long vertical
+                    // stroke left of center. Distinguish it from the 6.
+                    if ink(-0.43, 1.52) > 0.5
+                        && score(&[
+                            (-0.75, -1.65),
+                            (-0.75, -1.3),
+                            (-0.75, -0.75),
+                            (-0.75, -0.34),
+                            (0.25, -1.46),
+                            (1.08, -1.54),
+                            (0.2, -0.46),
+                            (0.72, -0.28),
+                            (-0.43, 0.5),
+                            (0.54, 0.5),
+                        ]) > 0.79
+                        && score(&[
+                            (-0.2, -1.6),
+                            (-0.2, -1.25),
+                            (-0.2, -0.67),
+                            (0.02, 1.55),
+                            (0., 0.51),
+                        ]) < 0.23
+                    {
+                        hits.push(((12, 8), x));
+                        break;
+                    }
                     if ink(-0.43, 1.52) > 0.6
                         && score(&[
                             (-0.35, 2.48),
@@ -121,6 +148,20 @@ impl Raster<'_> {
                         hits.push(((4, 4), x));
                         break;
                     }
+                    if four(1.) > 5.65
+                        && score(&[
+                            (-0.42, -1.59),
+                            (0.42, -1.59),
+                            (-0.45, -0.49),
+                            (0.43, -0.48),
+                            (0.36, -1.33),
+                            (0.38, -0.68),
+                        ]) > 0.78
+                        && score(&[(0., -1.52), (0., -0.52), (-0.38, -1.24), (-0.4, -0.78)]) < 0.25
+                    {
+                        hits.push(((3, 4), x));
+                        break;
+                    }
                 }
             }
             found.push(hits);
@@ -156,7 +197,7 @@ impl Raster<'_> {
         };
         let end = (right as f64 * scale) as usize;
         let mut best = None;
-        let mut length = 1;
+        let mut length = usize::from(left != 0);
         for direction in [-1, 1] {
             let order = if direction == -1 {
                 [0, 3, -1, 2, -2, 1, -3]
@@ -178,7 +219,8 @@ impl Raster<'_> {
                 };
                 for (staff, row) in rows.iter().take(4).enumerate() {
                     let g = row.gap * scale;
-                    let level = step - if staff == 3 { 2 } else { 0 };
+                    let bass = staff == 3 || (rows.len() == 4 && staff == 1);
+                    let level = step - if bass { 2 } else { 0 };
                     let mut hits = vec![];
                     for col in lo..hi {
                         let x = col as f64;
@@ -356,8 +398,12 @@ impl Raster<'_> {
     // Match the stem, aperture and stroke ends separately. Staff lines at
     // multiples of half a space carry little information about an accidental.
     fn accidental(&self, x: f64, y: f64, gap: f64) -> Option<i32> {
+        self.accidental_in(x, y, gap, 4.2, 3.38)
+    }
+
+    fn accidental_in(&self, x: f64, y: f64, gap: f64, space: f64, sharp_limit: f64) -> Option<i32> {
         let mut best = (0.86, None);
-        for offset in (1.26 * gap) as usize..=(4.2 * gap) as usize {
+        for offset in (1.26 * gap) as usize..=(space * gap) as usize {
             for dy in [-0.07, 0., 0.07] {
                 let ink = |u: f64, v: f64| {
                     (1.32 * self.ink(x - offset as f64 + u * gap, y + (v + dy) * gap)).min(1.)
@@ -394,7 +440,7 @@ impl Raster<'_> {
                         + ink(0.55, 0.3))
                         / 5.;
                 consider(0.3 * left + 0.4 * bowl + 0.30 * clear, -1);
-                if offset as f64 > gap * 3.38 {
+                if offset as f64 > gap * sharp_limit {
                     continue;
                 }
                 for w in [0.37, 0.40, 0.43, 0.46, 0.49, 0.52, 0.55, 0.58, 0.61] {
@@ -468,10 +514,20 @@ impl Raster<'_> {
         false
     }
 
-    fn stem(&self, x: f64, y: f64, g: f64, reverse: bool) -> Option<(bool, f64)> {
+    fn stem(
+        &self,
+        x: f64,
+        y: f64,
+        g: f64,
+        reverse: bool,
+        direction: Option<bool>,
+    ) -> Option<(bool, f64)> {
         let mut best = (0., false, 0.);
         for s in [-1., 1.] {
-            for i in 9..=14 {
+            if direction.is_some_and(|up| up != (s > 0.)) {
+                continue;
+            }
+            for i in 9..=15 {
                 let col = x + g * if reverse { -s } else { s } * f64::from(i) * 0.05;
                 let dark = |v: f64| self.ink(col, y - v * s * g);
                 if dark(0.7) < 0.4 || dark(1.3) < 0.4 {
@@ -542,8 +598,8 @@ impl Raster<'_> {
         }
         max
     }
-    fn slanted(&self, x: f64, y: f64, g: f64) -> (bool, f64) {
-        let ink = |a: f64, b: f64| self.ink(x + a * g, y + b * g);
+    fn slanted(&self, x: f64, y: f64, g: f64, width: f64) -> (bool, f64) {
+        let ink = |a: f64, b: f64| self.ink(x + a * g * width, y + b * g);
         let mut inside = 0.;
         let mut outside = 0.;
         let mut center = 0.;
@@ -785,9 +841,15 @@ impl Raster<'_> {
                 let mut best = (0., false, x, y);
                 for u in [-1., 0., 1.] {
                     for v in [-0.065, 0., 0.065] {
-                        let (open, score) = self.slanted(x + u, y + g * v, g);
+                        let (open, score) = self.slanted(x + u, y + g * v, g, 1.);
                         if score > best.0 {
                             best = (score, open, x + u, y + g * v);
+                        }
+                        if score > 0.70 && !open && best.0 < 0.9 {
+                            let (open, score) = self.slanted(x + u, y + g * v, g, 1.13);
+                            if !open && score > best.0 {
+                                best = (score, false, x + u, y + g * v);
+                            }
                         }
                         if old {
                             let score = self.steep(x + u, y + g * v, g);
@@ -801,7 +863,7 @@ impl Raster<'_> {
                 if score < 0.86 {
                     continue;
                 }
-                let Some((up, stem_height)) = self.stem(x, y, g, false).or_else(|| {
+                let Some((up, stem_height)) = self.stem(x, y, g, false, None).or_else(|| {
                     if open
                         && score > 0.895
                         && candidates.iter().any(|other: &Stemmed| {
@@ -810,7 +872,7 @@ impl Raster<'_> {
                                 && (other.head.x * scale - x).abs() < 1.5 * g
                         })
                     {
-                        self.stem(x, y, g, true)
+                        self.stem(x, y, g, true, None)
                     } else {
                         None
                     }
@@ -830,6 +892,7 @@ impl Raster<'_> {
                         accidental: None,
                     },
                     up,
+                    both_stems: self.stem(x, y, g, false, Some(!up)).is_some(),
                     stem_height,
                     beams: if open {
                         0
@@ -837,24 +900,42 @@ impl Raster<'_> {
                         self.beams(x, y, g, up, stem_height)
                     },
                     open,
-                    dotted: self.dot(x, y, g, step),
+                    dotted: self.dot(x, y, g, step)
+                        || (!up && step % 2 == 0 && self.dot(x, y + g, g, step)),
                 });
             }
         }
         candidates.sort_by(|a, b| b.head.score.total_cmp(&a.head.score));
         let mut found = Vec::<Stemmed>::new();
-        for mut n in candidates {
+        for n in candidates {
             if found.iter().any(|o| {
                 (n.head.x - o.head.x).abs() < 0.85 * row.gap
                     && (n.head.step - o.head.step).abs() <= 1
             }) {
                 continue;
             }
-            n.head.accidental =
-                self.accidental(n.head.x * scale, n.head.y * scale, row.gap * scale);
             found.push(n);
         }
         found.sort_by(|a, b| a.head.x.total_cmp(&b.head.x));
+        // Exclude the stem and head of the previous chord from the
+        // accidental search, especially for closely spaced eighth notes.
+        for i in 0..found.len() {
+            let h = found[i].head;
+            let space = found[..i]
+                .iter()
+                .rev()
+                .find(|o| h.x - o.head.x > 1.4 * row.gap && (h.step - o.head.step).abs() <= 5)
+                .map_or(4.2, |o| ((h.x - o.head.x) / row.gap - 1.18).min(4.2));
+            let (x, y, g) = (h.x * scale, h.y * scale, row.gap * scale);
+            // A natural can be tucked under the previous note on a leap.
+            found[i].head.accidental = self.accidental_in(x, y, g, space, 3.38).or_else(|| {
+                if space < 3.38 {
+                    self.accidental(x, y, g).filter(|&v| v == 0)
+                } else {
+                    None
+                }
+            });
+        }
         found
     }
 
@@ -913,6 +994,22 @@ impl Raster<'_> {
             }
         }
         result.sort_by(|a, b| a.x.total_cmp(&b.x));
+        // Accidentals in a dense chord may occupy several columns.
+        for i in 0..result.len() {
+            let h = result[i];
+            if h.accidental.is_none()
+                && result
+                    .iter()
+                    .filter(|other| {
+                        other.accidental.is_some() && (other.x - h.x).abs() < row.gap * 1.5
+                    })
+                    .count()
+                    >= 2
+            {
+                result[i].accidental =
+                    self.accidental_in(h.x * scale, h.y * scale, row.gap * scale, 4.2, 4.2);
+            }
+        }
         result
     }
 }
@@ -931,11 +1028,43 @@ impl Row {
         a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0)
     }
 }
+// A faded scan may have no solid black pixels even inside a filled
+// notehead. Estimate ink level from the darker portion of each page,
+// independently of blank margins. Leave high-contrast input alone.
+fn normalize(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut hist = [0usize; 128];
+    for &p in data.iter().step_by(7) {
+        if p < 128 {
+            hist[p as usize] += 1;
+        }
+    }
+    let total = hist.iter().sum::<usize>();
+    if total < 100 || hist[..6].iter().sum::<usize>() * 10 >= total {
+        return data.into();
+    }
+    let mut sum = 0;
+    let black = hist
+        .iter()
+        .position(|&n| {
+            sum += n;
+            sum * 4 >= total
+        })
+        .unwrap_or(0)
+        .min(80);
+    let lut: [u8; 256] =
+        std::array::from_fn(|n| (255 * n.saturating_sub(black) / (255 - black)) as u8);
+    data.iter()
+        .map(|&v| lut[v as usize])
+        .collect::<Vec<_>>()
+        .into()
+}
+
 pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
+    let data = normalize(data);
     let raster = Raster {
         width,
         height: data.len() / width,
-        data,
+        data: &data,
     };
     let scale = width as f64 / layout.width as f64;
     for (idx, row) in layout.staves.iter_mut().enumerate() {
@@ -946,20 +1075,21 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
         row.rests = raster.rests(row, scale);
     }
     for s in &mut layout.systems {
-        if s.last_staff + 1 - s.first_staff == 6 {
+        if matches!(s.last_staff + 1 - s.first_staff, 4 | 6) {
             let rows = &mut layout.staves[s.first_staff - 1..s.last_staff];
             let mut left = 0;
             for &x in &s.bar_ends {
                 s.signatures.push(raster.signature(rows, scale, left, x));
                 let symbol = raster.meter_symbol(rows, scale, left, x);
                 s.meters.push(symbol.map(|s| s.0));
-                if let Some((_, at)) = symbol {
+                if let Some((meter, at)) = symbol {
+                    let margin = if meter.0 >= 10 { 1.55 } else { 0.85 };
                     for row in rows.iter_mut() {
                         row.whole_heads
-                            .retain(|n| (n.x - at).abs() > 0.85 * row.gap);
+                            .retain(|n| (n.x - at).abs() > margin * row.gap);
                         row.stemmed
-                            .retain(|n| (n.head.x - at).abs() > 0.85 * row.gap);
-                        row.rests.retain(|n| (n.x - at).abs() > 0.85 * row.gap);
+                            .retain(|n| (n.head.x - at).abs() > margin * row.gap);
+                        row.rests.retain(|n| (n.x - at).abs() > margin * row.gap);
                     }
                 }
                 left = x;

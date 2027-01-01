@@ -5,13 +5,22 @@ use std::{fs, process::Command};
 
 #[test]
 fn six_staves_one_quarter_each() {
+    check(6, 6, 4);
+}
+
+#[test]
+fn four_staves_expand_shared_heads_into_unison() {
+    check(4, 6, 3);
+}
+
+fn check(staves: usize, notes: usize, flats: usize) {
     let tmp = tempfile::tempdir().unwrap();
     let mut doc = Document::with_version("1.4");
     let input = tmp.path().join("notes.pdf");
     let width = 2256usize;
     let height = 1400usize;
     let mut pixels = vec![255u8; width * height];
-    for i in 0..6 {
+    for i in 0..staves {
         let mid = 160 + i * 200;
         for l in 0..5 {
             let start = (mid - 32 + l * 16) * width;
@@ -31,7 +40,7 @@ fn six_staves_one_quarter_each() {
             pixels[y * width + 414..y * width + 416].fill(0);
         }
     }
-    for y in 128..=1193 {
+    for y in 128..=(staves - 1) * 200 + 193 {
         for x in [90, 2058] {
             pixels[y * width + x..y * width + x + 2].fill(0);
         }
@@ -73,7 +82,7 @@ fn six_staves_one_quarter_each() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let xml = fs::read_to_string(tmp.path().join("notes-p1-1.native.musicxml")).unwrap();
     assert_eq!(xml.matches("<part id=").count(), 5);
-    assert_eq!(xml.matches("<type>quarter</type>").count(), 6);
-    assert_eq!(xml.matches("<alter>-1</alter>").count(), 4);
-    assert_eq!(xml.matches("<pitch>").count(), 6);
+    assert_eq!(xml.matches("<type>quarter</type>").count(), notes);
+    assert_eq!(xml.matches("<alter>-1</alter>").count(), flats);
+    assert_eq!(xml.matches("<pitch>").count(), notes);
 }
