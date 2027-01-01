@@ -14,7 +14,7 @@ use std::{
 fn raw<'a>(n: Node<'_, 'a>) -> &'a str {
     &n.document().input_text()[n.range()]
 }
-fn fragment(n: Node, mut edits: Vec<Edit>) -> Result<String> {
+pub(crate) fn fragment(n: Node, mut edits: Vec<Edit>) -> Result<String> {
     for (r, _) in &mut edits {
         r.start -= n.range().start;
         r.end -= n.range().start;
@@ -24,7 +24,7 @@ fn fragment(n: Node, mut edits: Vec<Edit>) -> Result<String> {
 fn has(n: Node, tag: &str) -> bool {
     n.children().any(|c| c.has_tag_name(tag))
 }
-fn pitch(n: Node) -> i32 {
+pub(crate) fn pitch(n: Node) -> i32 {
     let Some(p) = n.children().find(|c| c.has_tag_name("pitch")) else {
         return -1;
     };

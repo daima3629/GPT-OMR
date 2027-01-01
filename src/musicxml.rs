@@ -5,7 +5,15 @@ use crate::{
 };
 use std::{collections::BTreeMap, fmt::Write};
 
-fn note(out: &mut String, e: &Event, staff: usize, voice: usize, chord: bool, scale: u32) {
+pub(crate) fn note(
+    out: &mut String,
+    e: &Event,
+    staff: usize,
+    voice: usize,
+    chord: bool,
+    scale: u32,
+    ticks: u32,
+) {
     out.push_str("<note>");
     if chord {
         out.push_str("<chord/>")
@@ -21,7 +29,7 @@ fn note(out: &mut String, e: &Event, staff: usize, voice: usize, chord: bool, sc
     } else {
         out.push_str("<rest/>")
     }
-    write!(out, "<duration>{}</duration>", e.duration).unwrap();
+    write!(out, "<duration>{ticks}</duration>").unwrap();
     if e.tied_in {
         out.push_str(r#"<tie type="stop"/>"#)
     }
@@ -54,6 +62,8 @@ fn note(out: &mut String, e: &Event, staff: usize, voice: usize, chord: bool, sc
     }
     if e.symbol == '¿' {
         out.push_str("<notehead>x</notehead>")
+    } else if e.symbol == '⊗' {
+        out.push_str("<notehead>circle-x</notehead>")
     }
     write!(out, "<staff>{staff}</staff>").unwrap();
     if e.tied_in || e.tied_out {
@@ -105,6 +115,7 @@ fn voices(out: &mut String, m: &Measure, part: usize, count: usize) {
                 voice,
                 onset == Some(e.start) && e.pitch.is_some(),
                 m.tick_scale,
+                e.duration,
             );
             cursor = e.start + e.duration;
             onset = Some(e.start);

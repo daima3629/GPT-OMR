@@ -22,6 +22,8 @@ pub struct System {
     pub bar_ends: Vec<usize>,
     pub signatures: Vec<Option<i32>>,
     pub meters: Vec<Option<(u32, u32)>>,
+    #[serde(skip)]
+    pub meter_positions: Vec<Option<f64>>,
     pub trailing_cancellation: bool,
 }
 
@@ -84,6 +86,7 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
                 bar_ends: std::mem::take(&mut ends),
                 signatures: vec![],
                 meters: vec![],
+                meter_positions: vec![],
                 trailing_cancellation: false,
             });
             first = i + 1;
@@ -96,6 +99,7 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
             bar_ends: ends,
             signatures: vec![],
             meters: vec![],
+            meter_positions: vec![],
             trailing_cancellation: false,
         });
     }
@@ -179,6 +183,8 @@ pub struct Row {
     pub treble_clef: bool,
     pub clef_changes: Vec<(f64, char)>,
     pub whole_heads: Vec<crate::heads::Head>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub crosses: Vec<crate::heads::Cross>,
     pub stemmed: Vec<crate::heads::Stemmed>,
     pub rests: Vec<crate::heads::Rest>,
 }
@@ -294,6 +300,7 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
             treble_clef: false,
             clef_changes: vec![],
             whole_heads: vec![],
+            crosses: vec![],
             stemmed: vec![],
             rests: vec![],
         });
@@ -456,12 +463,14 @@ mod tests {
             bar_ends: vec![320, 620],
             signatures: vec![],
             meters: vec![],
+            meter_positions: vec![],
             trailing_cancellation: false,
         }];
         assert!(pg.has_piano_ossia(&pg.systems[0]));
         for (staff, x, step) in [(6, 110., 0), (6, 420., 0), (4, 420., 1)] {
             let r = &mut pg.staves[staff];
             r.whole_heads.push(crate::heads::Head {
+                whole_dot: false,
                 x,
                 y: r.mid,
                 step,

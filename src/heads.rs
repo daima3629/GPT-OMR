@@ -5,6 +5,8 @@ use serde::Serialize;
 
 #[derive(Serialize, Clone, Copy, Debug)]
 pub struct Head {
+    #[serde(skip)]
+    pub whole_dot: bool,
     pub x: f64,
     pub y: f64,
     /// Diatonic steps above the middle line.
@@ -34,6 +36,13 @@ pub struct Rest {
     pub score: f64,
 }
 
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct Cross {
+    pub x: f64,
+    pub step: i32,
+    pub circle: bool,
+    pub dot: bool,
+}
 struct Raster<'a> {
     data: &'a [u8],
     width: usize,
@@ -41,6 +50,86 @@ struct Raster<'a> {
 }
 
 impl Raster<'_> {
+    // A spoken note has a central downward stem and four diagonal
+    // strokes. Sample outside the horizontal staff/ledger line.
+    fn crosses(&self, row: &Row, scale: f64) -> Vec<Cross> {
+        let track = self.track(row, scale);
+        let mut hits: Vec<(Cross, f64)> = vec![];
+        for x in 0..self.width {
+            let f = (x % 64) as f64 / 64.;
+            let (a, b) = track[x / 64];
+            let (c, d) = track[x / 64 + 1];
+            let g = b + (d - b) * f;
+            let mid = a + (c - a) * f;
+            let x = x as f64;
+            for step in -2..=8 {
+                let y = mid - step as f64 * 0.5 * g;
+                if self.ink(x, y + 1.25 * g) < 0.36 || self.ink(x, y + 1.75 * g) < 0.36 {
+                    continue;
+                }
+                let mut best = 0_f64;
+                let mut cy = y;
+                for dy in [-0.12, -0.06, 0., 0.06, 0.12] {
+                    let s = |u: f64, v: f64| self.ink(x + u * g, y + (dy + v) * g);
+                    let mut diag = 0.;
+                    let mut clear = 0.;
+                    for sign in [-1., 1.] {
+                        for h in [-0.34, -0.24, 0.24, 0.34] {
+                            diag += s(sign * h * 0.75, h);
+                            clear += s(sign * 0.48, h);
+                        }
+                    }
+                    let score = diag / 8. - clear / 16. - s(0., -0.3) * 0.25;
+                    if score > best {
+                        best = score;
+                        cy = y + dy * g;
+                    }
+                }
+                if best < 0.46 {
+                    continue;
+                }
+                let rim = [-1., 1.]
+                    .into_iter()
+                    .map(|s| {
+                        [0.57, 0.64, 0.71, 0.78]
+                            .into_iter()
+                            .map(|r| {
+                                self.ink(x + s * r * g, cy - 0.23 * g)
+                                    + self.ink(x + s * r * g, cy + 0.23 * g)
+                            })
+                            .fold(0_f64, f64::max)
+                    })
+                    .sum::<f64>();
+                let cross = Cross {
+                    x: x / scale,
+                    step,
+                    circle: rim > 1.65,
+                    dot: self.dot(x, cy, g, step),
+                };
+                if let Some(prev) = hits
+                    .iter_mut()
+                    .rev()
+                    .take(10)
+                    .find(|(p, _)| p.step == step && cross.x - p.x < row.gap)
+                {
+                    if best > prev.1 {
+                        *prev = (cross, best);
+                    }
+                } else {
+                    hits.push((cross, best));
+                }
+            }
+        }
+        hits.into_iter()
+            .map(|p| p.0)
+            .filter(|c| {
+                self.ink(
+                    c.x * scale,
+                    (row.center(c.x) - row.gap * (c.step as f64 * 0.5 + 0.85)) * scale,
+                ) < 0.5
+            })
+            .collect()
+    }
     // Confirm the stacked digits across at least three vocal staves. A
     // hollow lower lobe of an 8 can otherwise be mistaken for a whole note.
     fn meter_symbol(
@@ -212,8 +301,10 @@ impl Raster<'_> {
         let mut length = usize::from(left != 0);
         let mut canceled_at = 0;
         let mut last_sign = 0;
-        for direction in [-1i32, 1, -2, 2] {
-            let natural = direction.abs() == 2;
+        let mut partial = None;
+        for direction in [-1i32, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6] {
+            let natural = direction.abs() >= 2;
+            let skip = direction.unsigned_abs().saturating_sub(2) as usize;
             if natural && left == 0 {
                 continue;
             }
@@ -225,7 +316,7 @@ impl Raster<'_> {
             // Cancellation naturals can resemble the first flat. Keep every
             // viable prefix until the spacing of the next sign resolves it.
             let mut marks: Vec<usize> = vec![];
-            for (j, &step) in order.iter().enumerate() {
+            for (j, &step) in order.iter().skip(skip).enumerate() {
                 let mut votes = vec![];
                 let (lo, hi) = if j == 0 {
                     (begin, until.min(end))
@@ -323,7 +414,10 @@ impl Raster<'_> {
                 next.dedup();
                 marks = next;
                 if natural {
-                    if j >= 1 {
+                    if skip > 0 && j >= 2 && marks[0] < begin + (5.5 * gap) as usize {
+                        partial.get_or_insert(direction.signum() * skip as i32);
+                    }
+                    if skip == 0 && j >= 1 {
                         canceled_at = canceled_at.max(*marks.last()?);
                     }
                 } else if j + 1 > length {
@@ -336,7 +430,7 @@ impl Raster<'_> {
         if canceled_at > 0 && last_sign <= canceled_at + (gap * 0.65) as usize {
             Some(0)
         } else {
-            best
+            best.or(partial)
         }
     }
     fn ink(&self, x: f64, y: f64) -> f64 {
@@ -1065,6 +1159,7 @@ impl Raster<'_> {
                 }
                 candidates.push(Stemmed {
                     head: Head {
+                        whole_dot: false,
                         x: x / scale,
                         y: y / scale,
                         step,
@@ -1153,8 +1248,31 @@ impl Raster<'_> {
                         }
                     }
                 }
-                if best.0 > 0.925 {
+                if best.0 > 0.55 && best.0 < 0.925 && self.dot(x, y, gap, step) {
+                    for dx in [-1., 0., 1.] {
+                        for dy in [-0.12, 0., 0.12] {
+                            let sample =
+                                |u: f64, v: f64| self.ink(x + dx + u * gap, y + (dy + v) * gap);
+                            let mut score = 0.;
+                            for sign in [-1., 1.] {
+                                for v in [-0.24, -0.17, 0.17, 0.24] {
+                                    score += sample(sign * 0.62, v) + 1.
+                                        - sample(sign * 0.1 + v * 0.32, v);
+                                    score += 1. - sample(sign * 1.03, v);
+                                }
+                                score += sample(0., sign * 0.46);
+                            }
+                            let score = score / 26. - 0.08;
+                            if score > best.0 {
+                                best = (score, x + dx, y + dy * gap);
+                            }
+                        }
+                    }
+                }
+                if best.0 > 0.74 {
+                    let dotted = self.dot(best.1, best.2, gap, step);
                     matches.push(Head {
+                        whole_dot: dotted,
                         step,
                         x: best.1 / scale,
                         y: best.2 / scale,
@@ -1164,6 +1282,21 @@ impl Raster<'_> {
                 }
             }
         }
+        // Thick staff lines reduce the aperture score of whole notes.
+        // Only relax the threshold for vertically aligned dotted chords.
+        let dots: Vec<_> = matches
+            .iter()
+            .filter(|h| h.whole_dot && h.score > 0.84)
+            .copied()
+            .collect();
+        matches.retain(|h| {
+            h.score > 0.925
+                || (h.whole_dot
+                    && h.score > 0.84
+                    && dots.iter().any(|d| {
+                        (d.x - h.x).abs() < row.gap * 0.24 && (d.step - h.step).abs() >= 2
+                    }))
+        });
         matches.sort_by(|a, b| b.score.total_cmp(&a.score));
         let mut result = Vec::<Head>::new();
         for mut c in matches {
@@ -1253,6 +1386,9 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
         row.whole_heads = raster.heads(row, scale);
         let bottom = layout.systems.iter().any(|s| s.last_staff == idx + 1);
         let right = layout.systems.iter().any(|s| s.last_staff == idx + 2);
+        if !bottom && !right {
+            row.crosses = raster.crosses(row, scale);
+        }
         row.stemmed = raster.stemmed(
             row,
             scale,
@@ -1281,6 +1417,7 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
                 s.signatures.push(raster.signature(rows, scale, left, x));
                 let symbol = raster.meter_symbol(rows, scale, left, x);
                 s.meters.push(symbol.map(|s| s.0));
+                s.meter_positions.push(symbol.map(|s| s.1));
                 if let Some((meter, at)) = symbol {
                     let margin = if meter.0 >= 10 { 1.55 } else { 0.85 };
                     for row in rows.iter_mut() {

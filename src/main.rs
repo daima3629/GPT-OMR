@@ -16,6 +16,7 @@ mod repair;
 mod rhythm;
 mod scan;
 mod split;
+mod spoken;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;

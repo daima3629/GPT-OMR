@@ -7,12 +7,12 @@ use anyhow::Result;
 use roxmltree::{Document, Node};
 use serde_json::{Value, json};
 
-fn transpose(n: Node, key: i32, edits: &mut Vec<Edit>) -> Option<()> {
+fn transpose(n: Node, key: i32, shift: i32, edits: &mut Vec<Edit>) -> Option<()> {
     let p = n.children().find(|c| c.has_tag_name("pitch"))?;
     let index = "CDEFGAB".find(text(p, "step")?)? as i32;
     let octave = text(p, "octave")?.parse::<u8>().ok()?;
-    let pos = i32::from(octave) * 7 + index + 12;
-    if pos >= 70 {
+    let pos = i32::from(octave) * 7 + index + shift;
+    if !(0..70).contains(&pos) {
         return None;
     }
     let step = crate::recognition::step(pos);
@@ -34,6 +34,70 @@ fn transpose(n: Node, key: i32, edits: &mut Vec<Edit>) -> Option<()> {
         ),
     ));
     Some(())
+}
+
+fn center(c: Node) -> Option<i32> {
+    if text(c, "clef-octave-change").is_some() {
+        return None;
+    }
+    let base = match text(c, "sign")? {
+        "G" => 32,
+        "F" => 24,
+        _ => return None,
+    };
+    let line = text(c, "line")?.parse::<i32>().ok()?;
+    (1..=5).contains(&line).then_some(base + 2 * (3 - line))
+}
+
+// A row of cancellation naturals may be decoded as simultaneous clef
+// changes. Require a matching optical key on the next system, plus a
+// return to each previous clef before changing any of the parts.
+fn cancellations(parts: &[Node], index: usize, bar: usize, key: i32) -> Option<Vec<Edit>> {
+    let mut patch = vec![];
+    for &part in parts {
+        let lines = groups(part);
+        let tail = lines.get(index)?.get(bar..)?;
+        let clef = |c: &Node| c.has_tag_name("clef") && c.attribute("number").unwrap_or("1") == "1";
+        let previous = lines[..index]
+            .iter()
+            .flatten()
+            .chain(&lines[index][..bar])
+            .flat_map(|m| m.descendants())
+            .rfind(clef)?;
+        let cur = tail[0].descendants().find(clef)?;
+        let next = lines.get(index + 1)?.first()?.descendants().find(clef)?;
+        let shift = center(previous)? - center(cur)?;
+        if shift == 0
+            || center(next)? != center(previous)?
+            || tail[0]
+                .descendants()
+                .find(|n| n.has_tag_name("key"))
+                .and_then(|n| text(n, "fifths"))?
+                .parse::<i32>()
+                .ok()?
+                != key
+            || tail
+                .iter()
+                .flat_map(|m| m.descendants())
+                .filter(clef)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        patch.push((cur.range(), String::new()));
+        for n in tail.iter().flat_map(|m| m.children()).filter(|n| {
+            n.has_tag_name("note")
+                && text(*n, "staff").unwrap_or("1") == "1"
+                && n.children().any(|p| p.has_tag_name("pitch"))
+        }) {
+            if n.range().start < cur.range().end {
+                return None;
+            }
+            transpose(n, key, shift, &mut patch)?;
+        }
+    }
+    Some(patch)
 }
 
 pub fn check(xml: &str, layouts: &[Layout], log: &mut Vec<Value>) -> Result<String> {
@@ -65,6 +129,22 @@ pub fn check(xml: &str, layouts: &[Layout], log: &mut Vec<Value>) -> Result<Stri
     let mut key = 0;
     for (i, group) in bars.iter().enumerate() {
         let (page, system) = systems[i];
+        if parts.len() == 3
+            && system.last_staff - system.first_staff == 3
+            && let Some((j, Some(value))) = system
+                .signatures
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, v)| v.is_some())
+            && systems.get(i + 1).and_then(|(_, s)| s.signatures.first()) == Some(&Some(*value))
+            && let Some(patch) = cancellations(&parts, i, j, *value)
+        {
+            edits.extend(patch);
+            log.push(json!({"action":"retain clefs at key cancellation","page":page.page,"system_index":i+1,"check":"accidentals and octaves"}));
+            key = *value;
+            continue;
+        }
         let candidate = treble
             && system.last_staff - system.first_staff == parts.len()
             && page.staves[system.last_staff - 2].treble_clef
@@ -105,7 +185,7 @@ pub fn check(xml: &str, layouts: &[Layout], log: &mut Vec<Value>) -> Result<Stri
                     && n.has_tag_name("note")
                     && text(n, "staff") == Some("1")
                     && n.children().any(|c| c.has_tag_name("pitch"))
-                    && transpose(n, key, &mut patch).is_none()
+                    && transpose(n, key, 12, &mut patch).is_none()
                 {
                     valid = false;
                 }

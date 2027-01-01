@@ -59,7 +59,8 @@ impl State {
         }
     }
     fn chord(&self, heads: &[Head], staff: usize, multiple: bool, voice: usize) -> Option<String> {
-        let ticks = self.divisions?.checked_mul(4)?;
+        let dotted = self.meter == Some((12, 8));
+        let ticks = self.divisions?.checked_mul(if dotted { 6 } else { 4 })?;
         let center = self.centers[staff - 1]?;
         let mut xml = String::new();
         for (i, h) in heads.iter().enumerate() {
@@ -80,6 +81,9 @@ impl State {
                 write!(xml, "<alter>{alteration}</alter>").unwrap();
             }
             write!(xml,"<octave>{}</octave></pitch><duration>{ticks}</duration><voice>{voice}</voice><type>whole</type>",pitch/7).unwrap();
+            if dotted {
+                xml.push_str("<dot/>");
+            }
             if let Some(a) = h.accidental {
                 let sign = match a {
                     -1 => "flat",
@@ -124,8 +128,9 @@ fn add_voices(
     edits: &mut Vec<crate::reconcile::Edit>,
 ) -> Option<(usize, String, usize)> {
     let (beats, unit) = state.meter?;
-    let ticks = state.divisions?.checked_mul(4)?;
-    if beats != unit
+    let dotted = (beats, unit) == (12, 8);
+    let ticks = state.divisions?.checked_mul(if dotted { 6 } else { 4 })?;
+    if (beats != unit && !dotted)
         || m.attribute("implicit") == Some("yes")
         || !m.document().input_text()[m.range()].ends_with("</measure>")
     {
@@ -172,6 +177,11 @@ fn add_voices(
             continue;
         }
         let heads = candidate(row, bar.0, bar.1);
+        if dotted
+            && (occupied.contains(&staff) || heads.len() < 2 || !heads.iter().all(|h| h.whole_dot))
+        {
+            continue;
+        }
         let vocal_counterpoint = rows.len() == 1
             && voices.len() == 1
             && m.children()
@@ -406,6 +416,129 @@ fn vocal_line(
     Some((nodes[first].range().start..end, xml))
 }
 
+// The stacked digits in a time signature sometimes become a chord
+// preceding a complete line on the other hand. Require optical overlap,
+// an explicit full-measure rest, and matching cursor arithmetic.
+fn meter_chord(
+    m: Node,
+    state: &State,
+    at: f64,
+    right: f64,
+    gap: f64,
+) -> Option<Vec<crate::reconcile::Edit>> {
+    let width = m.attribute("width")?.parse::<f64>().ok()?;
+    let (beats, unit) = state.meter?;
+    let ticks = state
+        .divisions?
+        .checked_mul(beats)?
+        .checked_mul(4)?
+        .checked_div(unit)?;
+    let nodes: Vec<_> = m
+        .children()
+        .filter(|n| matches!(n.tag_name().name(), "backup" | "forward" | "note"))
+        .collect();
+    let first = *nodes.first()?;
+    let rest = *nodes.last()?;
+    let backup = *nodes.get(nodes.len().checked_sub(2)?)?;
+    if !backup.has_tag_name("backup")
+        || !rest
+            .children()
+            .any(|n| n.has_tag_name("rest") && n.attribute("measure") == Some("yes"))
+        || text(first, "staff")? != text(rest, "staff")?
+    {
+        return None;
+    }
+    let duration = |n: Node| text(n, "duration")?.parse::<u32>().ok();
+    let full = ticks.checked_add(duration(first)?)?;
+    if duration(backup)? != full || duration(rest)? != full {
+        return None;
+    }
+    let chord = |n: Node| n.children().any(|c| c.has_tag_name("chord"));
+    let size = 1 + nodes[1..].iter().take_while(|&&n| chord(n)).count();
+    if !(2..=4).contains(&size) || size + 2 >= nodes.len() {
+        return None;
+    }
+    let mut edits = vec![];
+    for &n in &nodes[..size] {
+        let x = right - (width - n.attribute("default-x")?.parse::<f64>().ok()?) * gap / 10.;
+        if !x.is_finite()
+            || (x - at).abs() > 1.4 * gap
+            || text(n, "staff")? != text(rest, "staff")?
+            || duration(n)? != duration(first)?
+            || !n.children().any(|c| c.has_tag_name("pitch"))
+            || n.children()
+                .any(|c| c.has_tag_name("tie") || c.has_tag_name("lyric"))
+        {
+            return None;
+        }
+        edits.push((n.range(), String::new()));
+    }
+    let mut total = 0u32;
+    for &n in &nodes[size..nodes.len() - 2] {
+        if !n.has_tag_name("note") || text(n, "staff")? == text(rest, "staff")? {
+            return None;
+        }
+        if !chord(n) {
+            total = total.checked_add(duration(n)?)?;
+        }
+    }
+    if total != ticks {
+        return None;
+    }
+    for n in [backup, rest] {
+        let d = n.children().find(|c| c.has_tag_name("duration"))?;
+        edits.push((d.range(), format!("<duration>{ticks}</duration>")));
+    }
+    Some(edits)
+}
+
+fn spoken_edit(
+    m: Node,
+    row: &Row,
+    state: &State,
+    left: usize,
+    right: usize,
+) -> Option<crate::reconcile::Edit> {
+    if state.meter != Some((12, 8)) || m.attribute("implicit") == Some("yes") {
+        return None;
+    }
+    let div = state.divisions?;
+    if div == 0 || div % 2 != 0 {
+        return None;
+    }
+    let line = crate::spoken::read(row, left as f64, right as f64, state.centers[0]?)?;
+    let mut xml = String::new();
+    for e in line {
+        let ticks = e.duration.checked_mul(div)? / 8;
+        crate::musicxml::note(&mut xml, &e, 1, 1, false, 1, ticks);
+    }
+    let input = m.document().input_text();
+    let range = m.range();
+    let notes: Vec<_> = m.children().filter(|n| n.has_tag_name("note")).collect();
+    if notes.len() > 1
+        || m.children()
+            .any(|n| n.has_tag_name("backup") || n.has_tag_name("forward"))
+        || m.descendants()
+            .any(|n| n.has_tag_name("lyric") || n.has_tag_name("tie"))
+    {
+        return None;
+    }
+    if let Some(n) = notes.first() {
+        if text(*n, "duration")?.parse::<u32>().ok()? >= div.checked_mul(6)? {
+            return None;
+        }
+        return Some((n.range(), xml));
+    }
+    if input[range.clone()].ends_with("/>") {
+        return Some((range.end - 2..range.end, format!(">{xml}</measure>")));
+    }
+    let at = m
+        .children()
+        .find(|n| n.has_tag_name("barline") && n.attribute("location") != Some("left"))
+        .map_or(range.end - "</measure>".len(), |n| n.range().start);
+    Some((at..at, xml))
+}
+
 pub fn restore(
     xml: &str,
     layouts: &[Layout],
@@ -460,6 +593,23 @@ pub fn restore(
                 let left = if j == 0 { 0 } else { system.bar_ends[j - 1] };
                 let from = system.first_staff - 1 + offset;
                 let rows = &page.staves[from..from + counts[part_idx]];
+                if rows.len() == 2
+                    && let Some(&Some(at)) = system.meter_positions.get(j)
+                    && let Some(patch) =
+                        meter_chord(m, &state, at, system.bar_ends[j] as f64, rows[1].gap)
+                {
+                    edits.extend(patch);
+                    log.push(json!({"action":"exclude chord overlapping time signature","measure":measure,"page":page.page,"part_index":part_idx+1,"check":"first piano attack"}));
+                    continue;
+                }
+                if rows.len() == 1
+                    && offset + 2 < total
+                    && let Some(edit) = spoken_edit(m, &rows[0], &state, left, system.bar_ends[j])
+                {
+                    edits.push(edit);
+                    log.push(json!({"action":"spoken rhythm from scan","page":page.page,"measure":measure,"part_index":part_idx+1,"check":"solo assignment, ties and playback"}));
+                    continue;
+                }
                 if total == 6
                     && parts.len() == 5
                     && part_idx < 4

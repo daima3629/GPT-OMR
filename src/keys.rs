@@ -107,7 +107,7 @@ pub fn consensus(
     let count = sizes.iter().sum::<usize>();
     let systems: Vec<_> = layouts.iter().flat_map(|p| &p.systems).collect();
     let mut signatures = vec![];
-    if sizes == [1, 1, 1, 1, 2]
+    if (sizes == [1, 1, 1, 1, 2] || sizes == [1, 1, 2])
         && let Some(p) = doc
             .root_element()
             .children()
@@ -166,7 +166,10 @@ pub fn consensus(
         if let Some(&Some(value)) = signatures.get(mi)
             && (raw.iter().any(|v| *v != raw[0])
                 || (mi > 0
-                    && value.abs() >= 3
+                    && (value.abs() >= 3
+                        || parts
+                            .iter()
+                            .all(|p| p[mi].descendants().any(|n| n.has_tag_name("clef"))))
                     && signatures[mi + 1..].iter().flatten().next() == Some(&value)))
         {
             optical = Some(value);

@@ -189,6 +189,63 @@ fn timing(n: Node, source: Node, duration: u32) -> Option<Vec<Edit>> {
     Some(edits)
 }
 
+// A homophonic choir may have different chord sizes on the two staves.
+// Compare each attack once, but update every member of each changed chord.
+fn chord_groups<'a, 'b>(bar: &Bar<'a, 'b>) -> Option<Vec<Vec<Node<'a, 'b>>>> {
+    if bar
+        .m
+        .children()
+        .any(|n| n.has_tag_name("backup") || n.has_tag_name("forward"))
+    {
+        return None;
+    }
+    let mut groups: Vec<Vec<Node>> = vec![];
+    for &n in &bar.notes {
+        if child(n, "grace").is_some() {
+            return None;
+        }
+        if child(n, "chord").is_some() {
+            let g = groups.last_mut()?;
+            if ticks(g[0])? != ticks(n)? {
+                return None;
+            }
+            g.push(n);
+        } else {
+            groups.push(vec![n]);
+        }
+    }
+    Some(groups)
+}
+
+fn chord_template(target: &Bar, source: &Bar, expected: u32) -> Option<Vec<Edit>> {
+    if target.div != source.div || extent(source)? != expected || extent(target)? == expected {
+        return None;
+    }
+    let a = chord_groups(target)?;
+    let b = chord_groups(source)?;
+    if a.len() != b.len() || a.len() < 4 || a.len() == target.notes.len() {
+        return None;
+    }
+    let mut changes = vec![];
+    for (notes, other) in a.iter().zip(&b) {
+        let s = other[0];
+        let n = notes[0];
+        if (x(n)? - x(s)?).abs() > 4. || child(s, "time-modification").is_some() {
+            return None;
+        }
+        let d = ticks(s)?;
+        if d != ticks(n)? {
+            if d.max(ticks(n)?) > d.min(ticks(n)?).saturating_mul(4) {
+                return None;
+            }
+            for &v in notes {
+                changes.extend(timing(v, s, d)?);
+            }
+        }
+    }
+    (!changes.is_empty()).then_some(changes)
+}
+
 fn template(target: &Bar, other: &Bar, expected: u32) -> Option<Vec<Edit>> {
     if target.notes.len() < 2
         || target.notes.len() != other.notes.len()
@@ -494,6 +551,181 @@ fn time_tag(m: Node, meter: (u32, u32)) -> Option<Edit> {
     Some((pos..pos, xml))
 }
 
+// Recover two independently stemmed vocal lines only if BOTH tile the
+// measure and each moving attack agrees with another complete part.
+fn independent(bar: &Bar, expected: u32, anchors: &[(f64, u32)], peer: &Bar) -> Option<Edit> {
+    let begin = bar.notes.first()?.range().start;
+    let end = bar.notes.last()?.range().end;
+    let mut xml = String::new();
+    let mut cursor = 0u32;
+    for n in bar.m.children().filter(Node::is_element) {
+        let name = n.tag_name().name();
+        if n.range().start < begin || n.range().end > end {
+            if matches!(name, "backup" | "forward") {
+                return None;
+            }
+            continue;
+        }
+        match name {
+            "backup" => cursor = cursor.checked_sub(ticks(n)?)?,
+            "note" if child(n, "chord").is_some() => {}
+            "note" | "forward" => cursor = cursor.checked_add(ticks(n)?)?,
+            "direction" if cursor == 0 => xml.push_str(&n.document().input_text()[n.range()]),
+            _ => return None,
+        }
+    }
+    if bar.notes.iter().any(|&n| {
+        child(n, "grace").is_some()
+            || child(n, "staff").is_some()
+            || child(n, "time-modification").is_some()
+    }) {
+        return None;
+    }
+    let mut lanes = [vec![], vec![]];
+    let mut shared = vec![];
+    let mut held = false;
+    let mut idx = 0;
+    while idx < bar.notes.len() {
+        let n = bar.notes[idx];
+        idx += 1;
+        if child(n, "chord").is_some() {
+            return None;
+        }
+        if let Some(&second) = bar.notes.get(idx).filter(|&&v| child(v, "chord").is_some()) {
+            if ticks(n)? != ticks(second)? || crate::split::pitch(n) == crate::split::pitch(second)
+            {
+                return None;
+            }
+            let high = usize::from(crate::split::pitch(n) < crate::split::pitch(second));
+            lanes[high].push(n);
+            lanes[1 - high].push(second);
+            idx += 1;
+        } else if child(n, "rest").is_some() {
+            shared.push(n);
+        } else {
+            let line = match text(n, "stem") {
+                Some("up") => 0,
+                Some("down") => 1,
+                None if ticks(n)? == expected && text(n, "type") == Some("whole") => {
+                    held = true;
+                    1
+                }
+                _ => return None,
+            };
+            lanes[line].push(n);
+        }
+    }
+    if lanes.iter().any(Vec::is_empty) || !lanes[0].iter().any(|&n| text(n, "stem") == Some("up")) {
+        return None;
+    }
+    let mut used = vec![false; shared.len()];
+    let mut dots = 0;
+    for (k, line) in lanes.iter_mut().enumerate() {
+        let voice = k + 1;
+        if k > 0 {
+            xml.push_str(&format!("<backup><duration>{expected}</duration></backup>"));
+        }
+        let sum = line
+            .iter()
+            .try_fold(0u32, |total, &n| total.checked_add(ticks(n)?))?;
+        if sum < expected {
+            for (j, &r) in shared.iter().enumerate() {
+                line.push(r);
+                used[j] = true;
+            }
+        }
+        line.sort_by(|&a, &b| x(a).partial_cmp(&x(b)).unwrap_or(std::cmp::Ordering::Equal));
+        let mut positions = vec![];
+        for (i, &n) in line.iter().enumerate() {
+            let u = x(n)?;
+            let mut matches = anchors
+                .iter()
+                .filter(|(v, _)| (*v - u).abs() <= 4.)
+                .map(|p| p.1);
+            let pos = match matches.next() {
+                Some(t) if matches.all(|v| v == t) => t,
+                None if k == 1
+                    && i == 0
+                    && ticks(n)? >= expected / 2
+                    && (u - x(*bar.notes.first()?)?).abs() < 36. =>
+                {
+                    0
+                }
+                _ => return None,
+            };
+            if i == 0 && pos != 0 {
+                return None;
+            }
+            positions.push(pos);
+        }
+        positions.push(expected);
+        for (i, &n) in line.iter().enumerate() {
+            let span = positions[i + 1].checked_sub(positions[i])?;
+            let mut edits = vec![(
+                child(n, "voice")?.range(),
+                format!("<voice>{voice}</voice>"),
+            )];
+            if let Some(c) = child(n, "chord") {
+                edits.push((c.range(), String::new()));
+            }
+            if let Some(s) = child(n, "stem") {
+                let stem = if k == 0 { "up" } else { "down" };
+                edits.push((s.range(), format!("<stem>{stem}</stem>")));
+            }
+            if span != ticks(n)? {
+                if ticks(n)? != bar.div
+                    || span.checked_mul(2)? != bar.div * 3
+                    || child(n, "dot").is_some()
+                    || text(n, "type") != Some("quarter")
+                {
+                    return None;
+                }
+                // Preserve a gap when the other vocal part shows a rest
+                // exactly between these attacks.
+                if peer.div == bar.div
+                    && extent(peer) == Some(expected)
+                    && peer.notes.iter().any(|&r| {
+                        child(r, "rest").is_some()
+                            && ticks(r) == Some(span - bar.div)
+                            && anchors
+                                .iter()
+                                .any(|&(u, at)| at == positions[i] + bar.div && x(r) == Some(u))
+                    })
+                {
+                    xml.push_str(&crate::split::fragment(n, edits).ok()?);
+                    xml.push_str(&format!(
+                        "<forward><duration>{}</duration><voice>{voice}</voice></forward>",
+                        span - bar.div
+                    ));
+                    continue;
+                }
+                dots += 1;
+                edits.push((
+                    child(n, "duration")?.range(),
+                    format!("<duration>{span}</duration>"),
+                ));
+                let at = child(n, "type")?.range().end;
+                edits.push((at..at, "<dot/>".to_owned()));
+            }
+            xml.push_str(&crate::split::fragment(n, edits).ok()?);
+        }
+    }
+    // A spurious rest may be superimposed on a sustained whole note.
+    if dots > 2
+        || shared.iter().zip(used).any(|(&n, used)| {
+            !used
+                && !(held
+                    && text(n, "type") == Some("half")
+                    && lanes[0]
+                        .iter()
+                        .any(|&a| x(a).zip(x(n)).is_some_and(|(u, v)| (u - v).abs() < 15.)))
+        })
+    {
+        return None;
+    }
+    Some((begin..end, xml))
+}
+
 pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> Result<String> {
     let doc = Document::parse(xml)?;
     let parts: Vec<_> = doc
@@ -552,6 +784,36 @@ pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> R
                 && beats.is_multiple_of(3)
                 && bar.div > 0
                 && num.is_multiple_of(unit)
+                && extent(bar).is_some_and(|d| d != expected)
+            {
+                let mut candidates = parts
+                    .iter()
+                    .filter_map(|q| chord_template(bar, &q[j], expected));
+                if parts.len() == 3 && i < 2 && beats == 12 {
+                    let anchors: Vec<_> = parts
+                        .iter()
+                        .filter(|q| q[j].div == bar.div)
+                        .filter_map(|q| columns(&q[j], expected))
+                        .flatten()
+                        .collect();
+                    if let Some(edit) = independent(bar, expected, &anchors, &parts[1 - i][j]) {
+                        edits.push(edit);
+                        log.push(json!({"action":"separate interleaved vocal lines","measure":j+1,"part_index":i+1,"check":"stem directions, rests and shared lyrics"}));
+                        continue;
+                    }
+                }
+                if let Some(changes) = candidates.next()
+                    && candidates.all(|c| c == changes)
+                {
+                    edits.extend(changes);
+                    log.push(json!({"action":"rhythm from aligned chord attacks","measure":j+1,"part_index":i+1,"check":"ties and beams"}));
+                    continue;
+                }
+            }
+            if unit == 8
+                && beats.is_multiple_of(3)
+                && bar.div > 0
+                && num.is_multiple_of(unit)
                 && extent(bar).is_some_and(|d| d.abs_diff(expected) <= bar.div && d != expected)
             {
                 let anchors: Vec<_> = parts
@@ -600,6 +862,55 @@ pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn align_each_member_of_a_chord() {
+        let mut target = String::new();
+        let mut source = String::new();
+        for x in [10, 42, 73, 104] {
+            let n = format!(
+                r#"<note default-x="{x}"><pitch/><duration>3</duration><type>quarter</type><dot/></note>"#
+            );
+            source.push_str(&n);
+            let damaged = if x == 42 {
+                n.replace(">3<", ">2<").replace("<dot/>", "")
+            } else {
+                n
+            };
+            target.push_str(&damaged);
+            target.push_str(&damaged.replace("<pitch/>", "<chord/><pitch/>"));
+        }
+        let part = |notes: String| {
+            format!(
+                "<part><measure><attributes><divisions>2</divisions></attributes>{notes}</measure></part>"
+            )
+        };
+        let xml = format!(
+            "<score-partwise>{}{}</score-partwise>",
+            part(target),
+            part(source)
+        );
+        let out = super::refine(&xml, Some((12, 8)), &mut vec![]).unwrap();
+        assert_eq!(out.matches("<duration>3</duration>").count(), 12);
+        assert_eq!(out.matches("<dot/>").count(), 12);
+    }
+
+    #[test]
+    fn separate_held_voice_only_with_matching_anchors() {
+        let line = r#"<part><measure><attributes><divisions>2</divisions></attributes>
+        <note default-x="10"><pitch/><duration>3</duration><voice>1</voice><stem>up</stem></note>
+        <note default-x="21"><pitch/><duration>12</duration><voice>1</voice><type>whole</type><dot/></note>
+        <note default-x="50"><pitch/><duration>3</duration><voice>1</voice><stem>up</stem></note>
+        <note default-x="90"><pitch/><duration>3</duration><voice>1</voice><stem>up</stem></note>
+        <note default-x="130"><pitch/><duration>3</duration><voice>1</voice><stem>up</stem></note>
+        </measure></part>"#;
+        let doc = roxmltree::Document::parse(line).unwrap();
+        let bar = &super::bars(doc.root_element())[0];
+        let anchors = [(10., 0), (50., 3), (90., 6), (130., 9)];
+        assert!(super::independent(bar, 12, &anchors[..3], bar).is_none());
+        let (_, xml) = super::independent(bar, 12, &anchors, bar).unwrap();
+        assert!(xml.contains("<backup><duration>12</duration></backup>"));
+        assert_eq!(xml.matches("<voice>2</voice>").count(), 1);
+    }
     #[test]
     fn infer_from_chords_and_backups_without_counting_them_twice() {
         let note = "<note><pitch/><duration>3</duration><type>quarter</type><dot/></note>";

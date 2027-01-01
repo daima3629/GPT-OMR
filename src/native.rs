@@ -16,6 +16,19 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
     let in_bar = |h: &Head| h.x > m.left + 0.55 * row.gap && h.x < m.right - 0.55 * row.gap;
     let mut pitches = BTreeMap::new();
     let staff = &m.rows[i];
+    if i < 4
+        && m.meter == (12, 8)
+        && let Some(mut line) =
+            crate::spoken::read(row, m.left, m.right, staff.pitch(m.left, row.mid))
+    {
+        for e in &mut line {
+            e.row = i;
+            e.lane = i;
+        }
+        m.events.extend(line);
+        m.warnings.insert("check spoken rhythm and solo assignment");
+        return;
+    }
     let mut event = |h: Head, start, duration, dotted, voice| {
         let pitch = staff.pitch(h.x, row.mid) + h.step;
         if let Some(value) = h.accidental {
@@ -41,7 +54,8 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
     };
     let mut held: Vec<_> = row.whole_heads.iter().filter(|h| in_bar(h)).collect();
     let mut notes: Vec<_> = row.stemmed.iter().filter(|n| in_bar(&n.head)).collect();
-    if !held.is_empty() && m.meter.0 != m.meter.1 {
+    let dotted_whole = m.length() == 48 && held.iter().any(|h| h.whole_dot);
+    if !held.is_empty() && m.meter.0 != m.meter.1 && !dotted_whole {
         m.warnings.insert("whole note duration needs review");
     }
     let mut t = 0;
@@ -51,9 +65,15 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
             .take_while(|e| e.x - h.x < row.gap * 1.75)
             .count();
         for e in held.drain(..count) {
-            m.events.push(event(*e, t, 32, false, 1));
+            m.events.push(event(
+                *e,
+                t,
+                if dotted_whole { 48 } else { 32 },
+                dotted_whole,
+                1,
+            ));
         }
-        t += 32;
+        t += if dotted_whole { 48 } else { 32 };
     }
     // A sustained half-note chord in compound duple time can share
     // its staff with a moving line. Treat the first cluster separately
