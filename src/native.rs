@@ -132,6 +132,24 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
             t = 12;
         }
     }
+    if i >= 4
+        && t == 0
+        && m.meter.1 == 4
+        && m.meter.0 >= 3
+        && let Some(positions) = quarter_pulse(&notes, m.meter.0, row.gap)
+    {
+        for (n, (start, voice)) in notes.iter().zip(positions) {
+            m.events.push(event(
+                n.head,
+                start,
+                if voice == 1 { 8 } else { 4 },
+                false,
+                voice,
+            ));
+        }
+        m.warnings.insert("check independent piano voice");
+        return;
+    }
     let moving = if t == 0 { 1 } else { 2 };
     let mut independent: Vec<&crate::heads::Stemmed> = vec![];
     if i >= 4 {
@@ -148,6 +166,18 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
                 if !independent.iter().any(|&n| std::ptr::eq(n, sustained)) {
                     independent.push(sustained);
                 }
+            }
+        }
+        // Keep every head on a shared sustained stem together.
+        for &n in &notes {
+            if independent.iter().any(|a| {
+                a.up == n.up
+                    && a.beams == n.beams
+                    && a.open == n.open
+                    && (a.head.x - n.head.x).abs() < 0.45 * row.gap
+            }) && !independent.iter().any(|a| std::ptr::eq(*a, n))
+            {
+                independent.push(n);
             }
         }
         notes.retain(|n| !independent.iter().any(|other| std::ptr::eq(*other, *n)));
@@ -176,7 +206,7 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
         let chord = &notes[..count];
         let dots = chord.iter().filter(|e| e.dotted).count() * 2 > chord.len()
             || (i >= 4
-                && m.meter.1 == 8
+                && (m.meter.1 == 8 || notes.get(count).is_some_and(|v| v.beams == 2))
                 && chord.len() >= 2
                 && chord
                     .iter()
@@ -191,6 +221,16 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
         // Trust the shared stem if at least two aligned heads agree.
         let beams = if i >= 4
             && count >= 3
+            && n.beams == 3
+            && chord[1].beams < 3
+            && chord[1].head.x - n.head.x > row.gap * 0.8
+            && chord[1..]
+                .iter()
+                .all(|e| e.head.x - chord[1].head.x < row.gap * 0.55 && e.beams == chord[1].beams)
+        {
+            chord[1].beams
+        } else if i >= 4
+            && count >= 3
             && n.beams < 3
             && chord[..count - 1]
                 .iter()
@@ -203,6 +243,7 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
             chord.iter().map(|e| e.beams).max().unwrap_or(0)
         };
         let dur = if n.open { 16 } else { 8 >> beams.min(3) };
+        let dots = dots && dur > 1;
         let duration = if dots { dur * 3 / 2 } else { dur };
         if chord.iter().any(|e| e.open != n.open || e.up != n.up) {
             m.warnings.insert("mixed chord or independent voices");
@@ -275,10 +316,12 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
             for n in m
                 .events
                 .iter_mut()
-                .filter(|e| e.row == i && e.voice == moving)
+                .filter(|e| e.row == i && e.voice >= moving)
             {
                 if n.x < r.x {
-                    start = start.max(n.start + n.duration);
+                    if n.voice == moving {
+                        start = start.max(n.start + n.duration);
+                    }
                 } else {
                     n.start += duration;
                 }
@@ -391,6 +434,57 @@ fn lane(m: &mut Measure, row: &Row, i: usize) {
     }
 }
 
+// A complete quarter-note ostinato can carry an independent offbeat line.
+// Require the other stem direction to fall on the same eighth-note grid.
+fn quarter_pulse(
+    notes: &[&crate::heads::Stemmed],
+    beats: u32,
+    gap: f64,
+) -> Option<Vec<(u32, usize)>> {
+    let anchor = notes.iter().find(|n| n.beams == 0)?;
+    if notes
+        .iter()
+        .any(|n| n.open || n.dotted || n.beams != u32::from(n.up != anchor.up))
+    {
+        return None;
+    }
+    let mut pulse = vec![];
+    for n in notes.iter().filter(|n| n.up == anchor.up) {
+        if pulse
+            .last()
+            .is_none_or(|x: &f64| n.head.x - *x > 0.55 * gap)
+        {
+            pulse.push(n.head.x);
+        }
+    }
+    if pulse.len() != beats as usize || pulse.len() < 2 {
+        return None;
+    }
+    let mut offbeat = false;
+    let mut result = vec![];
+    for n in notes {
+        let x = n.head.x;
+        let idx = pulse
+            .partition_point(|v| *v <= x + 0.55 * gap)
+            .checked_sub(1)?;
+        let half = x - pulse[idx] > 0.55 * gap;
+        if half {
+            let width = pulse
+                .get(idx + 1)
+                .map_or_else(|| pulse[idx] - pulse[idx - 1], |next| next - pulse[idx]);
+            if width < 3. * gap || ((x - pulse[idx]) / width - 0.5).abs() > 0.16 {
+                return None;
+            }
+            offbeat = true;
+        }
+        result.push((
+            8 * idx as u32 + 4 * u32::from(half),
+            if n.up == anchor.up { 1 } else { 2 },
+        ));
+    }
+    offbeat.then_some(result)
+}
+
 fn triplets(notes: &mut [Event], over: u32, heads: &[crate::heads::Stemmed]) -> bool {
     if !over.is_multiple_of(4) || notes.len() > 64 || notes.iter().any(|n| n.voice != 1) {
         return false;
@@ -417,7 +511,8 @@ fn triplets(notes: &mut [Event], over: u32, heads: &[crate::heads::Stemmed]) -> 
                 }
             };
             apply(i + 1, j, score, mask);
-            if j == groups {
+            let piano = notes[i].lane >= 4;
+            if j == groups || (piano && !(notes[i].start + 4 * j as u32).is_multiple_of(8)) {
                 continue;
             }
             for size in [2usize, 3] {
@@ -693,6 +788,330 @@ pub(crate) fn vocal_events(
     (t == m.length()).then_some(m.events)
 }
 
+// A beam can connect right-staff heads to the left-hand line. Keep
+// their written staff and move only the timing to the other hand.
+fn cross_staff(m: &mut Measure, upper: &Row) {
+    let length = m.length();
+    let end = |staff| {
+        m.events
+            .iter()
+            .filter(|e| e.row == staff)
+            .map(|e| e.start + e.duration)
+            .max()
+            .unwrap_or(0)
+    };
+    let (top, bottom) = (end(4), end(5));
+    if top <= length
+        || bottom >= length
+        || top - length != length - bottom
+        || m.events
+            .iter()
+            .any(|e| e.row >= 4 && (e.voice != 1 || e.triplet))
+    {
+        return;
+    }
+    let gap = length - bottom;
+    let Some(head) = upper.stemmed.iter().find(|n| {
+        !n.up
+            && n.stem_height > 9.
+            && n.head.x > m.left
+            && n.head.x < m.right
+            && m.events
+                .iter()
+                .any(|e| e.row == 4 && e.x == n.head.x && e.duration == gap)
+    }) else {
+        return;
+    };
+    let Some(group) = m.events.iter().find(|e| e.row == 4 && e.x == head.head.x) else {
+        return;
+    };
+    let start = group.start;
+    let x = group.x;
+    if m.events
+        .iter()
+        .filter(|e| e.row == 5 && e.x < x)
+        .map(|e| e.start + e.duration)
+        .max()
+        .unwrap_or(0)
+        != start
+        || m.events
+            .iter()
+            .any(|e| e.row == 5 && (e.x - x).abs() < upper.gap * 0.6)
+    {
+        return;
+    }
+    for e in &mut m.events {
+        if e.row == 4 && e.start == start {
+            e.lane = 5;
+        } else if e.row == 4 && e.start > start {
+            e.start -= gap;
+        } else if e.row == 5 && e.start >= start {
+            e.start += gap;
+        }
+    }
+    m.warnings.insert("check cross-staff beaming");
+}
+
+// Recheck the last beat after moving a cross-staff chord. A printed
+// eighth rest followed by two evenly spaced attacks can fill a triplet.
+fn final_triplet(m: &mut Measure, upper: &Row) {
+    if !m.events.iter().any(|n| n.lane == 5 && n.row == 4) || m.length() < 24 {
+        return;
+    }
+    let begin = m.length() - 24;
+    let mut first = f64::INFINITY;
+    let mut last = f64::INFINITY;
+    let mut prior = m.left;
+    for n in m.events.iter().filter(|n| n.lane == 4) {
+        if n.start < begin {
+            prior = prior.max(n.x);
+            continue;
+        }
+        if n.duration != 12 || n.pitch.is_none() || n.triplet {
+            return;
+        }
+        if n.start == begin {
+            first = first.min(n.x);
+        } else if n.start == begin + 12 {
+            last = last.min(n.x);
+        } else {
+            return;
+        }
+    }
+    if !first.is_finite() || !last.is_finite() || last - first < 1.5 * upper.gap {
+        return;
+    }
+    let Some(rest) = upper.rests.iter().find(|r| {
+        r.x > prior + upper.gap
+            && r.x < first - upper.gap
+            && r.duration == 4
+            && !r.dotted
+            && ((first - r.x) / (last - first) - 1.).abs() < 0.3
+    }) else {
+        return;
+    };
+    for n in m
+        .events
+        .iter_mut()
+        .filter(|n| n.lane == 4 && n.start >= begin)
+    {
+        n.duration = 8;
+        n.start = begin + if n.start == begin { 8 } else { 16 };
+        n.triplet = true;
+    }
+    m.events.push(Event {
+        lane: 4,
+        row: 4,
+        voice: 1,
+        x: rest.x,
+        y: upper.mid,
+        start: begin,
+        duration: 8,
+        triplet: true,
+        ..Default::default()
+    });
+    m.warnings.insert("check triplet after cross-staff chord");
+}
+
+// Fit a single piano voice in quarter-based meters. Each simultaneous
+// chord counts as one onset. A triplet may include an eighth rest, even
+// when only the parallel staff retained the printed rest.
+fn piano_triplets(m: &mut Measure, rows: &[Row]) {
+    if m.meter.1 != 4 || m.tick_scale != 3 {
+        return;
+    }
+    let end = m.length();
+    for lane in 4..=5 {
+        let row = &rows[rows.len() + lane - 6];
+        let other = &rows[rows.len() + 3 - lane];
+        let mut ids: Vec<_> = m
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.lane == lane && n.voice == 1)
+            .map(|(i, _)| i)
+            .collect();
+        ids.sort_by_key(|&i| m.events[i].start);
+        if ids.len() < 3
+            || ids
+                .iter()
+                .any(|&i| m.events[i].row != lane || m.events[i].triplet)
+        {
+            continue;
+        }
+        let mut attacks = Vec::<Event>::new();
+        let mut original = vec![];
+        for &i in &ids {
+            let n = &m.events[i];
+            if original.last() == Some(&n.start) {
+                continue;
+            }
+            original.push(n.start);
+            let mut a = n.clone();
+            a.start /= 3;
+            a.duration /= 3;
+            attacks.push(a);
+        }
+        let actual = attacks.iter().map(|e| e.duration).sum::<u32>();
+        if actual > end / 2 {
+            continue;
+        }
+        let mut extra = vec![];
+        for r in row.rests.iter().chain(&other.rests) {
+            if r.duration != 4
+                || r.x <= m.left + row.gap
+                || r.x >= m.right - row.gap
+                || attacks.iter().any(|e| (e.x - r.x).abs() < row.gap)
+                || extra.iter().any(|e: &Event| (e.x - r.x).abs() < row.gap)
+            {
+                continue;
+            }
+            let local = row.rests.iter().any(|v| std::ptr::eq(r, v));
+            let pickup = local
+                && attacks.iter().find(|a| a.x > r.x).is_some_and(|a| {
+                    if r.dotted {
+                        a.duration == 2
+                    } else {
+                        a.duration == 4
+                    }
+                });
+            if !pickup
+                && (r.dotted
+                    || !attacks.windows(2).any(|pair| {
+                        let (before, after) = (&pair[0], &pair[1]);
+                        let (l, h) = (r.x - before.x, after.x - r.x);
+                        l > row.gap
+                            && h > row.gap
+                            && l.max(h) < 4.5 * row.gap
+                            && (l - h).abs() < l.min(h) * 0.6
+                            && before.duration == 4
+                            && after.duration == 4
+                    }))
+            {
+                continue;
+            }
+            extra.push(Event {
+                x: r.x,
+                y: row.mid,
+                row: lane,
+                lane,
+                voice: 1,
+                duration: if r.dotted { 6 } else { 4 },
+                dotted: r.dotted,
+                ..Default::default()
+            });
+        }
+        let extend = actual + extra.iter().map(|a| a.duration).sum::<u32>() <= end / 2;
+        if extend {
+            attacks.extend(extra);
+        }
+        attacks.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut t = 0;
+        for a in &mut attacks {
+            a.start = t;
+            t += a.duration;
+        }
+        if t <= end / 3
+            || !triplets(&mut attacks, t - end / 3, &row.stemmed)
+            || !(attacks.windows(3).any(|group| {
+                group.iter().all(|a| a.triplet && a.duration == 4)
+                    && group[..2].iter().any(|a| {
+                        row.stemmed
+                            .iter()
+                            .any(|h| h.joins_next && (h.head.x - a.x).abs() < row.gap * 0.55)
+                    })
+            }) || attacks.windows(4).any(|g| {
+                g[0].dotted
+                    && g[0].duration == 6
+                    && g[1].duration == 2
+                    && g[2].triplet
+                    && g[3].triplet
+                    && g[2].duration == 4
+                    && g[3].duration == 8
+                    && g[3].x - g[2].x < 4. * row.gap
+            }))
+        {
+            continue;
+        }
+        // Compress only complete groups that begin on a beat. Avoid
+        // altering straight runs with just one misread short note.
+        let mut at = 0u32;
+        let mut left = 0;
+        let mut valid = true;
+        let mut source = 0;
+        let mut positions = BTreeMap::new();
+        let mut added = vec![];
+        for a in &mut attacks {
+            if a.triplet && left == 0 {
+                if !at.is_multiple_of(24) {
+                    valid = false;
+                    break;
+                }
+                left = 12;
+            }
+            if (left > 0) != a.triplet || (left > 0 && left < a.duration) {
+                valid = false;
+                break;
+            }
+            if a.triplet {
+                left -= a.duration;
+            }
+            a.start = at;
+            a.duration *= if a.triplet { 2 } else { 3 };
+            at += a.duration;
+            if let Some(&o) = original.get(source)
+                && ids
+                    .iter()
+                    .any(|&i| m.events[i].start == o && m.events[i].x == a.x)
+            {
+                positions.insert(o, (a.start, a.duration, a.triplet));
+                source += 1;
+            } else if a.pitch.is_none() && (a.triplet || a.dotted) {
+                added.push(a.clone());
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid || left != 0 || at != end || source != original.len() {
+            continue;
+        }
+        if ids.iter().any(|&i| {
+            let e = &m.events[i];
+            positions
+                .get(&e.start)
+                .is_none_or(|v| v.2 && e.duration / 3 * 2 != v.1 || !v.2 && e.duration != v.1)
+        }) {
+            continue;
+        }
+        // A sustained note on the opposite stem still starts with the
+        // same printed chord after inserting a pickup rest.
+        for e in m
+            .events
+            .iter_mut()
+            .filter(|n| n.lane == lane && n.voice > 1)
+        {
+            if let Some(&(start, _, _)) = positions.get(&e.start)
+                && row
+                    .stemmed
+                    .iter()
+                    .any(|h| (h.head.x - e.x).abs() < row.gap * 0.55)
+                && attacks
+                    .iter()
+                    .any(|a| a.start == start && (a.x - e.x).abs() < row.gap * 0.55)
+            {
+                e.start = start;
+            }
+        }
+        for i in ids {
+            let e = &mut m.events[i];
+            (e.start, e.duration, e.triplet) = positions[&e.start];
+        }
+        m.events.extend(added);
+        m.warnings.insert("check piano triplets");
+    }
+}
+
 fn scale_time(m: &mut Measure) {
     m.tick_scale = 3;
     let mut previous = BTreeMap::new();
@@ -715,7 +1134,7 @@ fn align_attacks(m: &mut Measure) {
     let length = m.length();
     for (idx, n) in m.events.iter().enumerate() {
         lanes
-            .entry((n.row, n.voice))
+            .entry((n.lane, n.voice))
             .or_insert_with(Vec::new)
             .push(idx);
     }
@@ -841,6 +1260,37 @@ fn separate(m: &mut Measure, source: &Row) -> [Row; 2] {
         }
     }
     [upper, lower]
+}
+
+// Audit the final logical lanes (including cross-staff movements). Count
+// the union of sounding intervals and explicit rests, excluding XML padding.
+fn timing_gaps(m: &Measure) -> Vec<serde_json::Value> {
+    let mut issues = vec![];
+    let end = m.length();
+    for (lane, staff) in m.rows.iter().enumerate() {
+        let mut spans: Vec<_> = m
+            .events
+            .iter()
+            .filter(|n| n.lane == lane)
+            .map(|n| (n.start, n.start + n.duration))
+            .collect();
+        spans.sort_unstable();
+        let mut cursor = 0;
+        let mut missing = 0;
+        for (start, stop) in &spans {
+            missing += start.min(&end).saturating_sub(cursor);
+            cursor = cursor.max(*stop);
+        }
+        missing += end.saturating_sub(cursor);
+        let excess = cursor.saturating_sub(end);
+        if missing > 0 || excess > 0 {
+            issues.push(
+                json!({"lane":lane+1,"staff":staff.sub,"empty":spans.is_empty(),
+                "uncovered_ticks":missing,"overrun_ticks":excess}),
+            );
+        }
+    }
+    issues
 }
 
 pub fn run(pages: &[Layout], meter: (u32, u32), initial: Option<i32>, out: &Path) -> Result<()> {
@@ -1112,9 +1562,12 @@ fn read(
                         lane(&mut m, row, i);
                     }
                 }
+                cross_staff(&mut m, &rows[rows.len() - 2]);
                 overlapping_piano(&mut m);
                 compound_columns(&mut m, rows);
                 scale_time(&mut m);
+                final_triplet(&mut m, &rows[rows.len() - 2]);
+                piano_triplets(&mut m, rows);
                 align_attacks(&mut m);
                 // Alternative accompaniment must never move vocal attacks.
                 if let Some(main) = primary {
@@ -1137,17 +1590,27 @@ fn read(
             canceled = s.trailing_cancellation;
         }
     }
+    let mut timing_measures = 0;
     let results: Vec<_> = measures
-        .iter()
+        .iter_mut()
         .enumerate()
-        .map(|(i, m)| json!({"measure":i+1,"page":m.page,"system":m.system,"meter":m.meter,"fifths":m.fifths,"warnings":m.warnings}))
+        .map(|(i, m)| {
+            let issues=timing_gaps(m);
+            m.warnings.remove("check rhythm or missing rests");
+            if !issues.is_empty() {
+                timing_measures+=1;
+                m.warnings.insert("check final rhythm or missing rests");
+            }
+            json!({"measure":i+1,"page":m.page,"system":m.system,"meter":m.meter,"fifths":m.fifths,"warnings":m.warnings,
+                "ticks_per_quarter":8*m.tick_scale,"timing_issues":issues})
+        })
         .collect();
     let notes = measures
         .iter()
         .flat_map(|m| &m.events)
         .filter(|n| n.pitch.is_some())
         .count();
-    let summary = json!({"pages":pages.len(),"measures":measures.len(),"flagged_measures":measures.iter().filter(|m|!m.warnings.is_empty()).count(),"notes":notes});
+    let summary = json!({"pages":pages.len(),"measures":measures.len(),"timing_measures":timing_measures,"flagged_measures":measures.iter().filter(|m|!m.warnings.is_empty()).count(),"notes":notes});
     ensure!(
         measures.iter().any(|m| !m.events.is_empty()),
         "No notes detected"
@@ -1167,6 +1630,63 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coverage_uses_logical_lane_and_counts_chords_once() {
+        let staff = Staff {
+            left: 0.,
+            right: 100.,
+            gap: 8.,
+            mid: 80.,
+            part: 4,
+            sub: 1,
+            clefs: vec![],
+        };
+        let mut m = Measure {
+            page: 1,
+            system: 1,
+            left: 0.,
+            right: 100.,
+            tick_scale: 3,
+            meter: (2, 4),
+            fifths: 0,
+            rows: vec![staff; 2],
+            warnings: Default::default(),
+            events: vec![],
+        };
+        for (start, duration) in [(0, 24), (0, 24), (30, 24)] {
+            m.events.push(Event {
+                start,
+                duration,
+                lane: 1,
+                row: 0,
+                ..Default::default()
+            });
+        }
+        let issues = timing_gaps(&m);
+        assert_eq!(issues[0]["empty"], true);
+        assert_eq!(issues[1]["uncovered_ticks"], 6);
+        assert_eq!(issues[1]["overrun_ticks"], 6);
+        m.events[2].start = 24;
+        assert_eq!(timing_gaps(&m).len(), 1);
+    }
+
+    #[test]
+    fn piano_triplet_must_start_on_a_beat() {
+        let mut notes: Vec<_> = (0..3)
+            .map(|i| Event {
+                lane: 4,
+                voice: 1,
+                start: 4 * i + 4,
+                duration: 4,
+                ..Default::default()
+            })
+            .collect();
+        assert!(!triplets(&mut notes, 4, &[]));
+        for n in &mut notes {
+            n.start -= 4;
+        }
+        assert!(triplets(&mut notes, 4, &[]));
+    }
     #[test]
     fn dotted_chord_can_overlap_five_eighth_notes() {
         let staff = Staff {

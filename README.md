@@ -6,6 +6,12 @@ Experimental offline optical music recognition for SATB choir and piano, written
 
 合唱とピアノ伴奏の楽譜PDFを解析するコマンドラインツールです。すべての処理を手元の端末で行います。GPTのAPIキーやPythonは不要です。スキャン譜の音符認識には別途 [Audiveris](https://github.com/Audiveris/audiveris) を使用できます。
 
+## 拍数の確認
+
+`--native` の変換後に `*.native.json` を開くと、`summary.timing_measures` に拍の過不足がある小節数が出ます。各小節の `timing_issues` は、合唱4声部を1〜4、ピアノ上段・下段を5・6として、時間が埋まらなかった部分を `uncovered_ticks`、小節末を超えた長さを `overrun_ticks` に記録します。単位は `ticks_per_quarter` で四分音符1個分です。
+
+和音や複数声部が重なる時間は一度だけ数え、段をまたぐ音はリズムを担当する側に含めます。全休符の未検出や弱起でも警告が出る場合があります。拍数が合っていても、音高、休符の位置、三連符や内声の割り当ては原譜と照合してください。
+
 ## 対応範囲
 
 | 入力 | 出力 | 制限 |

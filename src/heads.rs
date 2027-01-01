@@ -1612,6 +1612,39 @@ fn normalize(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         .into()
 }
 
+// The same ledger-line head can fall within both hands' search ranges.
+// Prefer the nearer staff only if the stem also joins a chord there.
+fn discard_duplicate_heads(rows: &mut [Row]) {
+    if rows.len() < 2 {
+        return;
+    }
+    let (high, low) = rows.split_at_mut(rows.len() - 1);
+    let upper = high.last_mut().unwrap();
+    let lower = &mut low[0];
+    let supported = |row: &Row, n: &Stemmed| {
+        row.stemmed.iter().any(|a| {
+            (a.head.x - n.head.x).abs() < 0.38 * row.gap
+                && (a.head.y - n.head.y).abs() < 0.34 * row.gap
+                && a.head.step.abs() + 2 <= n.head.step.abs()
+                && a.up == n.up
+                && a.open == n.open
+                && row.stemmed.iter().any(|b| {
+                    a.head.step != b.head.step
+                        && a.up == b.up
+                        && a.open == b.open
+                        && b.head.step.abs() < a.head.step.abs()
+                        && (b.head.x - a.head.x).abs() < 0.45 * row.gap
+                })
+        })
+    };
+    upper
+        .stemmed
+        .retain(|n| n.head.step > -9 || n.up || !supported(lower, n));
+    lower
+        .stemmed
+        .retain(|n| n.head.step < 9 || !n.up || !supported(upper, n));
+}
+
 pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
     let data = normalize(data);
     let raster = Raster {
@@ -1664,6 +1697,7 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
     for s in &mut layout.systems {
         if matches!(s.last_staff + 1 - s.first_staff, 4 | 6 | 8) {
             let rows = &mut layout.staves[s.first_staff - 1..s.last_staff];
+            discard_duplicate_heads(rows);
             for k in rows.len() - 2..rows.len() {
                 rows[k].clef_changes = raster.changes(&rows[k], scale);
                 if let Some(is_g) = raster.piano_clef(rows, scale, k) {
