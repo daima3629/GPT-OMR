@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{collections::BTreeMap, fmt::Write};
 
-fn note(out: &mut String, e: &Event, staff: usize, voice: usize, chord: bool) {
+fn note(out: &mut String, e: &Event, staff: usize, voice: usize, chord: bool, scale: u32) {
     out.push_str("<note>");
     if chord {
         out.push_str("<chord/>")
@@ -35,7 +35,8 @@ fn note(out: &mut String, e: &Event, staff: usize, voice: usize, chord: bool) {
         } else {
             e.duration
         };
-        let kind = match base {
+        let base = if e.triplet { base * 3 / 2 } else { base };
+        let kind = match base / scale {
             32 => "whole",
             16 => "half",
             8 => "quarter",
@@ -46,6 +47,9 @@ fn note(out: &mut String, e: &Event, staff: usize, voice: usize, chord: bool) {
         write!(out, "<type>{kind}</type>").unwrap();
         if e.dotted {
             out.push_str("<dot/>")
+        }
+        if e.triplet {
+            out.push_str("<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>");
         }
     }
     if e.symbol == '¿' {
@@ -100,6 +104,7 @@ fn voices(out: &mut String, m: &Measure, part: usize, count: usize) {
                 m.rows[e.row].sub,
                 voice,
                 onset == Some(e.start) && e.pitch.is_some(),
+                m.tick_scale,
             );
             cursor = e.start + e.duration;
             onset = Some(e.start);
@@ -122,8 +127,8 @@ fn track(out: &mut String, part: usize, count: usize, measures: &[Measure]) {
             });
         }
         let mut attrs = String::new();
-        if i == 0 {
-            attrs.push_str("<divisions>8</divisions>")
+        if previous.is_none_or(|prev| prev.tick_scale != m.tick_scale) {
+            write!(attrs, "<divisions>{}</divisions>", 8 * m.tick_scale).unwrap();
         }
         if previous.is_none_or(|p| p.fifths != m.fifths) {
             write!(attrs, "<key><fifths>{}</fifths></key>", m.fifths).unwrap();

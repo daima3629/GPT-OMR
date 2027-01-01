@@ -1,4 +1,4 @@
-//! Read whole noteheads independently of the external transcriber.
+//! Read noteheads, stems, rests and signatures directly from the scan.
 //! All reported positions refer to the layout image, not the high-res decode.
 use crate::scan::{Layout, Row};
 use serde::Serialize;
@@ -14,6 +14,24 @@ pub struct Head {
     pub accidental: Option<i32>,
 }
 
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct Stemmed {
+    #[serde(flatten)]
+    pub head: Head,
+    pub open: bool,
+    pub up: bool,
+    pub dotted: bool,
+    pub stem_height: f64,
+    pub beams: u32,
+}
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct Rest {
+    pub x: f64,
+    pub duration: u32,
+    pub dotted: bool,
+    pub score: f64,
+}
+
 struct Raster<'a> {
     data: &'a [u8],
     width: usize,
@@ -21,6 +39,226 @@ struct Raster<'a> {
 }
 
 impl Raster<'_> {
+    // Confirm the stacked digits across at least three vocal staves. A
+    // hollow lower lobe of an 8 can otherwise be mistaken for a whole note.
+    fn meter_symbol(
+        &self,
+        rows: &[Row],
+        scale: f64,
+        left: usize,
+        right: usize,
+    ) -> Option<((u32, u32), f64)> {
+        let g = rows[0].gap * scale;
+        let min = if left == 0 {
+            self.width / 16
+        } else {
+            (left as f64 * scale + g) as usize
+        };
+        let max = (right as f64 * scale) as usize;
+        let max = max.min(if left == 0 {
+            self.width / 3
+        } else {
+            min + (g * 13.) as usize
+        });
+        let mut found = vec![];
+        for row in rows.iter().take(4) {
+            let mut hits = vec![];
+            for col in min..max {
+                let x = col as f64;
+                let mid = (row.center(x / scale) + 0.5) * scale - 0.5;
+                let g = row.gap * scale;
+                for shift in [-0.1, 0., 0.1] {
+                    let ink = |u: f64, v: f64| {
+                        (self.ink(x + g * u, mid + g * (v + shift)) * 1.32).min(1.)
+                    };
+                    if ink(0.33, 1.48) < 0.48 {
+                        continue;
+                    }
+                    let score = |points: &[(f64, f64)]| {
+                        points.iter().map(|&(u, v)| ink(u, v)).sum::<f64>() / points.len() as f64
+                    };
+                    if ink(-0.43, 1.52) > 0.6
+                        && score(&[
+                            (-0.35, 2.48),
+                            (0., 2.48),
+                            (0.35, 2.48),
+                            (-0.35, -2.48),
+                            (0., -2.48),
+                            (0.35, -2.48),
+                        ]) < 0.16
+                        && score(&[
+                            (-0.42, -1.39),
+                            (0.39, -1.39),
+                            (-0.42, -0.5),
+                            (0.46, -0.49),
+                            (-0.45, 0.55),
+                            (0.51, 0.57),
+                            (-0.34, 0.72),
+                            (-0.45, 1.68),
+                            (0.45, 1.65),
+                        ]) > 0.8
+                        && score(&[(0., 1.62), (0., 1.46), (0., 0.52), (0., -0.49), (0., -1.45)])
+                            < 0.19
+                    {
+                        hits.push(((6, 8), x));
+                        break;
+                    }
+                    let four = |cy: f64| {
+                        let at = |u, v| ink(u, v + cy);
+                        at(0.27, 0.62)
+                            + at(0.27, 0.32)
+                            + at(0.27, -0.2)
+                            + at(0.27, -0.45)
+                            + at(-0.05, -0.75)
+                            + at(-0.2, -0.35)
+                            + at(-0.43, 0.12)
+                            + at(-0.08, 0.46)
+                            - at(-0.1, 0.19)
+                            - at(-0.42, 0.66)
+                            - at(0.48, -0.68)
+                    };
+                    if four(-1.) > 5.65 && four(1.) > 5.65 {
+                        hits.push(((4, 4), x));
+                        break;
+                    }
+                }
+            }
+            found.push(hits);
+        }
+        for &(m, x) in found.iter().flatten() {
+            if found
+                .iter()
+                .filter(|hits| {
+                    hits.iter()
+                        .any(|&(v, u)| m == v && (x - u).abs() < g * 0.45)
+                })
+                .count()
+                >= if left == 0 && m == (6, 8) { 4 } else { 3 }
+            {
+                return Some((m, x / scale));
+            }
+        }
+        None
+    }
+    // Test aligned key signatures on the first four staves of a regular
+    // SATB system. Require a sequence of symbols in the conventional order.
+    fn signature(&self, rows: &[Row], scale: f64, left: usize, right: usize) -> Option<i32> {
+        let gap = rows[0].gap * scale;
+        let begin = if left == 0 {
+            self.width / 20
+        } else {
+            (left as f64 * scale + 0.5 * gap) as usize
+        };
+        let until = if left == 0 {
+            self.width / 3
+        } else {
+            begin + (9. * gap) as usize
+        };
+        let end = (right as f64 * scale) as usize;
+        let mut best = None;
+        let mut length = 1;
+        for direction in [-1, 1] {
+            let order = if direction == -1 {
+                [0, 3, -1, 2, -2, 1, -3]
+            } else {
+                [4, 1, 5, 2, -1, 3, 0]
+            };
+            // Cancellation naturals can resemble the first flat. Keep every
+            // viable prefix until the spacing of the next sign resolves it.
+            let mut marks: Vec<usize> = vec![];
+            for (j, &step) in order.iter().enumerate() {
+                let mut votes = vec![];
+                let (lo, hi) = if j == 0 {
+                    (begin, until.min(end))
+                } else {
+                    (
+                        marks[0] + (0.74 * gap) as usize,
+                        (marks.last()? + (1.6 * gap) as usize).min(end),
+                    )
+                };
+                for (staff, row) in rows.iter().take(4).enumerate() {
+                    let g = row.gap * scale;
+                    let level = step - if staff == 3 { 2 } else { 0 };
+                    let mut hits = vec![];
+                    for col in lo..hi {
+                        let x = col as f64;
+                        let mid = (row.center(x / scale) + 0.5) * scale - 0.5;
+                        let center = mid - f64::from(level) * g * 0.5;
+                        if self.ink(x, center - 0.73 * g) < 0.3 {
+                            continue;
+                        }
+                        for dy in [0., -0.09, 0.09, -0.18, 0.18] {
+                            let ink = |u: f64, v: f64| {
+                                (self.ink(x + u * g, center + (v + dy) * g) * 1.4).min(1.)
+                            };
+                            let column = |u| {
+                                [-1.08, -0.8, -0.62, -0.3, -0.14, 0.21, 0.37]
+                                    .iter()
+                                    .map(|&v| ink(u, v))
+                                    .sum::<f64>()
+                                    / 7.
+                            };
+                            if column(0.) < 0.78 {
+                                continue;
+                            }
+                            let ok = if direction < 0 {
+                                ink(0., 0.8) < 0.5
+                                    && ink(0.22, -0.16) < 0.6
+                                    && ink(0.47, -0.23)
+                                        + ink(0.45, 0.03)
+                                        + ink(0.31, 0.24)
+                                        + ink(0.21, 0.37)
+                                        + ink(0.27, -0.5)
+                                        > 3.28
+                            } else {
+                                ink(0., 0.87) > 0.55
+                                    && ink(0.23, -0.16) < 0.64
+                                    && ink(0.23, 0.16) < 0.64
+                                    && ink(0.23, -0.5) + ink(0.23, 0.5) > 1.48
+                                    && [0.39, 0.44, 0.49, 0.54]
+                                        .into_iter()
+                                        .any(|u| column(u) > 0.7 && ink(u, 0.8) > 0.53)
+                            };
+                            if ok {
+                                hits.push(col);
+                                break;
+                            }
+                        }
+                    }
+                    votes.push(hits);
+                }
+                let mut next = vec![];
+                for &v in votes.iter().flatten() {
+                    if j != 0
+                        && !marks.iter().any(|&from| {
+                            let delta = v.saturating_sub(from);
+                            ((0.74 * gap) as usize..(1.6 * gap) as usize).contains(&delta)
+                        })
+                    {
+                        continue;
+                    }
+                    let n = votes
+                        .iter()
+                        .filter(|z| z.iter().any(|x| (x.abs_diff(v) as f64) < gap * 0.42))
+                        .count();
+                    if n >= if j == 0 { 3 } else { 2 } {
+                        next.push(v);
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                next.sort_unstable();
+                next.dedup();
+                marks = next;
+                if j + 1 > length {
+                    length = j + 1;
+                    best = Some(direction * length as i32);
+                }
+            }
+        }
+        best
+    }
     fn ink(&self, x: f64, y: f64) -> f64 {
         let (i, j) = (x as usize, y as usize);
         if i + 1 >= self.width || j + 1 >= self.height || x < 0. || y < 0. {
@@ -84,7 +322,15 @@ impl Raster<'_> {
     }
 
     fn whole(&self, x: f64, y: f64, g: f64) -> f64 {
-        let sample = |dx: f64, dy: f64| self.ink(x + dx * g, y + dy * g);
+        let raw = self.whole_score(x, y, g, 1.);
+        if raw > 0.925 {
+            raw
+        } else {
+            raw.max(self.whole_score(x, y, g, 1.28) - 0.05)
+        }
+    }
+    fn whole_score(&self, x: f64, y: f64, g: f64, contrast: f64) -> f64 {
+        let sample = |dx: f64, dy: f64| (contrast * self.ink(x + dx * g, y + dy * g)).min(1.);
         // Two thick side walls and a slanted, hollow interior. Ignore the
         // center band, where staff and ledger lines can cross the aperture.
         let mut wall = 0.;
@@ -111,10 +357,11 @@ impl Raster<'_> {
     // multiples of half a space carry little information about an accidental.
     fn accidental(&self, x: f64, y: f64, gap: f64) -> Option<i32> {
         let mut best = (0.86, None);
-        for offset in (1.38 * gap) as usize..=(4.2 * gap) as usize {
+        for offset in (1.26 * gap) as usize..=(4.2 * gap) as usize {
             for dy in [-0.07, 0., 0.07] {
-                let ink =
-                    |u: f64, v: f64| self.ink(x - offset as f64 + u * gap, y + (v + dy) * gap);
+                let ink = |u: f64, v: f64| {
+                    (1.32 * self.ink(x - offset as f64 + u * gap, y + (v + dy) * gap)).min(1.)
+                };
                 let column = |u, v: f64| {
                     [-0.24, -0.13, 0.13, 0.24]
                         .iter()
@@ -147,7 +394,10 @@ impl Raster<'_> {
                         + ink(0.55, 0.3))
                         / 5.;
                 consider(0.3 * left + 0.4 * bowl + 0.30 * clear, -1);
-                for w in [0.43, 0.46, 0.49, 0.52, 0.55, 0.58, 0.61] {
+                if offset as f64 > gap * 3.38 {
+                    continue;
+                }
+                for w in [0.37, 0.40, 0.43, 0.46, 0.49, 0.52, 0.55, 0.58, 0.61] {
                     let right = (column(w, 0.) + ink(w, 0.75) + ink(w, 1.1)) / 3.;
                     if right < 0.7 {
                         continue;
@@ -218,6 +468,396 @@ impl Raster<'_> {
         false
     }
 
+    fn stem(&self, x: f64, y: f64, g: f64, reverse: bool) -> Option<(bool, f64)> {
+        let mut best = (0., false, 0.);
+        for s in [-1., 1.] {
+            for i in 9..=14 {
+                let col = x + g * if reverse { -s } else { s } * f64::from(i) * 0.05;
+                let dark = |v: f64| self.ink(col, y - v * s * g);
+                if dark(0.7) < 0.4 || dark(1.3) < 0.4 {
+                    continue;
+                }
+                let d = (4..=24).map(|j| dark(f64::from(j) * 0.1)).sum::<f64>() / 21.;
+                if d > best.0 && d > 0.62 {
+                    let h = (25..=80)
+                        .find(|&j| dark(f64::from(j) * 0.1) < 0.32)
+                        .unwrap_or(80);
+                    best = (d, s > 0., f64::from(h) * 0.1);
+                }
+            }
+        }
+        (best.0 > 0.).then_some((best.1, best.2))
+    }
+
+    fn beams(&self, x: f64, y: f64, g: f64, up: bool, h: f64) -> u32 {
+        let sign = if up { 1. } else { -1. };
+        let at = |a: f64, v: f64| self.ink(x + (sign * 0.56 + a) * g, y + sign * (v - h) * g);
+        let mut max = 0;
+        for side in [-1., 1.] {
+            let mut count = 0;
+            for k in 0..3 {
+                let base = f64::from(k) * 0.76;
+                let dark = (0..=13)
+                    .filter(|&j| {
+                        let v = base + f64::from(j) * 0.05;
+                        at(side * 0.28, v) + at(side * 0.41, v) > 1.38
+                    })
+                    .count();
+                if dark < 5 {
+                    break;
+                }
+                count += 1;
+            }
+            max = max.max(count);
+        }
+        // A single flag curves to the right for both stem directions.
+        if max == 0 && h > 2.85 {
+            let hits = [
+                (0.13, 0.78),
+                (0.20, 0.88),
+                (0.24, 0.99),
+                (0.34, 1.08),
+                (0.43, 1.17),
+                (0.57, 1.28),
+                (0.67, 1.39),
+                (0.76, 1.52),
+            ]
+            .iter()
+            .filter(|&&(dx, dy)| at(dx, dy) > 0.42)
+            .count();
+            if hits >= 6 {
+                max = 1;
+            }
+            let band = |lo: i32, hi: i32| {
+                (lo..=hi)
+                    .filter(|&j| {
+                        let v = f64::from(j) * 0.05;
+                        at(0.23, v) + at(0.34, v) + at(0.42, v) > 1.65
+                    })
+                    .count()
+            };
+            if band(9, 24) >= 5 {
+                max = if band(26, 39) >= 5 { 2 } else { 1 };
+            }
+        }
+        max
+    }
+    fn slanted(&self, x: f64, y: f64, g: f64) -> (bool, f64) {
+        let ink = |a: f64, b: f64| self.ink(x + a * g, y + b * g);
+        let mut inside = 0.;
+        let mut outside = 0.;
+        let mut center = 0.;
+        for s in [-1., 1.] {
+            for (u, v) in [
+                (0.48, -0.28),
+                (0.53, -0.16),
+                (0.32, -0.38),
+                (0.18, -0.39),
+                (-0.09, -0.3),
+                (-0.24, -0.19),
+            ] {
+                inside += ink(s * u, s * v);
+            }
+            for (u, v) in [
+                (0.76, -0.2),
+                (0.74, 0.2),
+                (0.38, 0.4),
+                (0.51, 0.31),
+                (-0.66, 0.37),
+            ] {
+                outside += ink(s * u, s * v);
+            }
+            for (u, v) in [(0., -0.12), (0.19, -0.17), (0.32, -0.20), (0.12, -0.25)] {
+                center += ink(s * u, s * v);
+            }
+        }
+        let open = center < 4.;
+        let mid = if open { 1. - center / 8. } else { center / 8. };
+        (
+            open,
+            0.47 * inside / 12. + 0.28 * (1. - outside / 10.) + 0.25 * mid,
+        )
+    }
+
+    // Many older engraving styles have a much steeper white slash
+    // through a half note than modern digital fonts.
+    fn steep(&self, x: f64, y: f64, g: f64) -> f64 {
+        let ink = |u: f64, v: f64| self.ink(x + u * g, y + v * g);
+        let mut dark = 0.;
+        let mut white = 0.;
+        for s in [-1., 1.] {
+            for (a, b) in [
+                (-0.44, -0.13),
+                (-0.35, -0.21),
+                (-0.25, -0.31),
+                (-0.13, -0.36),
+                (-0.01, -0.4),
+                (0.52, -0.21),
+            ] {
+                dark += ink(s * a, s * b);
+            }
+            for (a, b) in [
+                (0.12, -0.13),
+                (0.20, -0.20),
+                (0.25, -0.26),
+                (0.43, 0.36),
+                (0.7, -0.22),
+                (0.71, 0.22),
+            ] {
+                white += 1. - ink(s * a, s * b);
+            }
+        }
+        (dark + white) / 24.
+    }
+
+    fn dot(&self, x: f64, y: f64, g: f64, step: i32) -> bool {
+        let cy = if step % 2 == 0 { y - 0.5 * g } else { y };
+        [-0.08, 0., 0.08].into_iter().any(|offset| {
+            (8..=20).any(|i| {
+                let cy = cy + offset * g;
+                let cx = x + g * 0.1 * f64::from(i);
+                let mut core = 0.;
+                let mut surround = 0.;
+                for s in [-1., 1.] {
+                    core += self.ink(cx + s * g * 0.08, cy) + self.ink(cx, cy + s * g * 0.08);
+                    surround += self.ink(cx + s * g * 0.26, cy) + self.ink(cx, cy + s * g * 0.26);
+                }
+                core > 2.92 && surround < 0.85
+            })
+        })
+    }
+    fn rests(&self, row: &Row, scale: f64) -> Vec<Rest> {
+        let track = self.track(row, scale);
+        let mut candidates = vec![];
+        for x in 0..self.width {
+            let f = (x % 64) as f64 / 64.;
+            let (a, b) = track[x / 64];
+            let (c, d) = track[x / 64 + 1];
+            let g = b + f * (d - b);
+            let mid = a + f * (c - a);
+            let x = x as f64;
+            if self.ink(x, mid - g * 0.23) < 0.25 && self.ink(x - g * 0.4, mid - g * 0.48) < 0.25 {
+                continue;
+            }
+            for v in [-0.06, 0., 0.06] {
+                let y = mid + g * v;
+                let ink = |u: f64, h: f64| (1.31 * self.ink(x + u * g, y + h * g)).min(1.);
+                let mut test = |duration, dark: &[(f64, f64)], light: &[(f64, f64)]| {
+                    let average = |points: &[(f64, f64)]| {
+                        points.iter().map(|&(u, h)| ink(u, h)).sum::<f64>() / points.len() as f64
+                    };
+                    let black = average(dark);
+                    if black < 0.78 {
+                        return;
+                    }
+                    let white = 1. - average(light);
+                    let score = (black + white) / 2.;
+                    if score > 0.885 {
+                        candidates.push(Rest {
+                            x: x / scale,
+                            duration,
+                            dotted: self.dot(x, y, g, 0),
+                            score,
+                        });
+                    }
+                };
+                if ink(-0.4, -0.47) > 0.45 && ink(0., 0.44) > 0.32 {
+                    test(
+                        4,
+                        &[
+                            (-0.4, -0.46),
+                            (-0.31, -0.36),
+                            (-0.5, -0.45),
+                            (-0.4, -0.57),
+                            (-0.35, -0.23),
+                            (-0.1, -0.25),
+                            (0.25, -0.4),
+                            (0.31, -0.56),
+                            (0.14, -0.14),
+                            (0.06, 0.2),
+                            (-0.02, 0.51),
+                            (-0.1, 0.74),
+                        ],
+                        &[
+                            (0., -0.54),
+                            (-0.2, -0.75),
+                            (-0.33, 0.26),
+                            (0.4, 0.2),
+                            (0.3, 0.56),
+                            (-0.37, 0.66),
+                            (0.57, -0.45),
+                            (-0.72, -0.46),
+                        ],
+                    );
+                }
+                if ink(0., -0.36) > 0.5 && ink(-0.29, 0.73) > 0.37 {
+                    test(
+                        8,
+                        &[
+                            (0.18, -0.77),
+                            (0.28, -0.7),
+                            (0.05, -0.55),
+                            (0.16, -0.44),
+                            (0., -0.32),
+                            (-0.12, -0.17),
+                            (0., -0.16),
+                            (0.04, 0.19),
+                            (0.22, 0.54),
+                            (0., 0.54),
+                            (-0.24, 0.53),
+                            (-0.34, 0.68),
+                            (-0.24, 0.81),
+                            (-0.12, 1.14),
+                        ],
+                        &[
+                            (-0.29, -0.76),
+                            (-0.47, -0.24),
+                            (0.5, -0.33),
+                            (-0.23, 0.21),
+                            (0.44, 0.23),
+                            (0.05, 0.8),
+                            (0.29, 0.83),
+                            (-0.58, 0.55),
+                            (0.22, 1.17),
+                        ],
+                    );
+                }
+                if ink(0., -0.21) > 0.7 && ink(-0.56, -0.22) > 0.5 && ink(0.56, -0.22) > 0.5 {
+                    test(
+                        16,
+                        &[
+                            (-0.48, -0.19),
+                            (-0.48, -0.34),
+                            (0., -0.19),
+                            (0., -0.34),
+                            (0.48, -0.19),
+                            (0.48, -0.34),
+                        ],
+                        &[
+                            (-0.4, 0.21),
+                            (0., 0.22),
+                            (0.4, 0.21),
+                            (-0.4, -0.64),
+                            (0., -0.64),
+                            (0.4, -0.64),
+                            (-0.9, -0.22),
+                            (0.9, -0.22),
+                        ],
+                    );
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut found = Vec::<Rest>::new();
+        for c in candidates {
+            if !found.iter().any(|r| (r.x - c.x).abs() < row.gap)
+                && !row.stemmed.iter().any(|n| (n.head.x - c.x).abs() < row.gap)
+                && !row.whole_heads.iter().any(|n| (n.x - c.x).abs() < row.gap)
+            {
+                found.push(c);
+            }
+        }
+        found.sort_by(|a, b| a.x.total_cmp(&b.x));
+        found
+    }
+
+    fn stemmed(&self, row: &Row, scale: f64, lower: i32) -> Vec<Stemmed> {
+        let track = self.track(row, scale);
+        let mut candidates = vec![];
+        for x in (0..self.width).step_by(2) {
+            let fraction = (x % 64) as f64 / 64.;
+            let (a, b) = track[x / 64];
+            let (c, d) = track[x / 64 + 1];
+            let g = b + fraction * (d - b);
+            let mid = a + fraction * (c - a);
+            let x = x as f64;
+            for step in lower..=10 {
+                let y = mid - f64::from(step) * g * 0.5;
+                let normal = self.ink(x + 0.34 * g, y - 0.36 * g) >= 0.43
+                    && self.ink(x - 0.34 * g, y + 0.36 * g) >= 0.43;
+                let old = self.ink(x - 0.28 * g, y - 0.24 * g) > 0.43
+                    && self.ink(x + 0.28 * g, y + 0.24 * g) > 0.43
+                    && self.ink(x + 0.2 * g, y - 0.2 * g) + self.ink(x - 0.2 * g, y + 0.2 * g)
+                        < 0.65;
+                if !normal && !old {
+                    continue;
+                }
+                let mut best = (0., false, x, y);
+                for u in [-1., 0., 1.] {
+                    for v in [-0.065, 0., 0.065] {
+                        let (open, score) = self.slanted(x + u, y + g * v, g);
+                        if score > best.0 {
+                            best = (score, open, x + u, y + g * v);
+                        }
+                        if old {
+                            let score = self.steep(x + u, y + g * v, g);
+                            if score > best.0 {
+                                best = (score, true, x + u, y + g * v);
+                            }
+                        }
+                    }
+                }
+                let (score, open, x, y) = best;
+                if score < 0.86 {
+                    continue;
+                }
+                let Some((up, stem_height)) = self.stem(x, y, g, false).or_else(|| {
+                    if open
+                        && score > 0.895
+                        && candidates.iter().any(|other: &Stemmed| {
+                            other.open
+                                && (other.head.step - step).abs() == 1
+                                && (other.head.x * scale - x).abs() < 1.5 * g
+                        })
+                    {
+                        self.stem(x, y, g, true)
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+                if stem_height <= 2.6 && up && ((open && step == -2) || (step == 2 && score < 0.9))
+                {
+                    continue;
+                }
+                candidates.push(Stemmed {
+                    head: Head {
+                        x: x / scale,
+                        y: y / scale,
+                        step,
+                        score,
+                        accidental: None,
+                    },
+                    up,
+                    stem_height,
+                    beams: if open {
+                        0
+                    } else {
+                        self.beams(x, y, g, up, stem_height)
+                    },
+                    open,
+                    dotted: self.dot(x, y, g, step),
+                });
+            }
+        }
+        candidates.sort_by(|a, b| b.head.score.total_cmp(&a.head.score));
+        let mut found = Vec::<Stemmed>::new();
+        for mut n in candidates {
+            if found.iter().any(|o| {
+                (n.head.x - o.head.x).abs() < 0.85 * row.gap
+                    && (n.head.step - o.head.step).abs() <= 1
+            }) {
+                continue;
+            }
+            n.head.accidental =
+                self.accidental(n.head.x * scale, n.head.y * scale, row.gap * scale);
+            found.push(n);
+        }
+        found.sort_by(|a, b| a.head.x.total_cmp(&b.head.x));
+        found
+    }
+
     fn heads(&self, row: &Row, scale: f64) -> Vec<Head> {
         let track = self.track(row, scale);
         let mut matches = vec![];
@@ -228,7 +868,7 @@ impl Raster<'_> {
             let (y1, g1) = track[x / 64 + 1];
             let mid = y0 + (y1 - y0) * fraction;
             let gap = g0 + (g1 - g0) * fraction;
-            for step in -12..=12 {
+            for step in -10..=10 {
                 let y = mid - 0.5 * step as f64 * gap;
                 if y < gap || y + gap >= self.height as f64 {
                     continue;
@@ -298,9 +938,33 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
         data,
     };
     let scale = width as f64 / layout.width as f64;
-    for row in &mut layout.staves {
+    for (idx, row) in layout.staves.iter_mut().enumerate() {
         row.treble_clef = raster.treble(row, scale);
         row.whole_heads = raster.heads(row, scale);
+        let bottom = layout.systems.iter().any(|s| s.last_staff == idx + 1);
+        row.stemmed = raster.stemmed(row, scale, if bottom { -16 } else { -10 });
+        row.rests = raster.rests(row, scale);
+    }
+    for s in &mut layout.systems {
+        if s.last_staff + 1 - s.first_staff == 6 {
+            let rows = &mut layout.staves[s.first_staff - 1..s.last_staff];
+            let mut left = 0;
+            for &x in &s.bar_ends {
+                s.signatures.push(raster.signature(rows, scale, left, x));
+                let symbol = raster.meter_symbol(rows, scale, left, x);
+                s.meters.push(symbol.map(|s| s.0));
+                if let Some((_, at)) = symbol {
+                    for row in rows.iter_mut() {
+                        row.whole_heads
+                            .retain(|n| (n.x - at).abs() > 0.85 * row.gap);
+                        row.stemmed
+                            .retain(|n| (n.head.x - at).abs() > 0.85 * row.gap);
+                        row.rests.retain(|n| (n.x - at).abs() > 0.85 * row.gap);
+                    }
+                }
+                left = x;
+            }
+        }
     }
     let found: Vec<_> = layout
         .staves

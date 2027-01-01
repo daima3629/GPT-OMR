@@ -20,6 +20,8 @@ pub struct System {
     pub first_staff: usize,
     pub last_staff: usize,
     pub bar_ends: Vec<usize>,
+    pub signatures: Vec<Option<i32>>,
+    pub meters: Vec<Option<(u32, u32)>>,
 }
 
 // Find vertical strokes between adjacent staves. Allow a pixel of skew
@@ -79,6 +81,8 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
                 first_staff: first + 1,
                 last_staff: i + 1,
                 bar_ends: std::mem::take(&mut ends),
+                signatures: vec![],
+                meters: vec![],
             });
             first = i + 1;
         }
@@ -88,6 +92,8 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
             first_staff: first + 1,
             last_staff: rows.len(),
             bar_ends: ends,
+            signatures: vec![],
+            meters: vec![],
         });
     }
     for group in &mut groups {
@@ -161,6 +167,8 @@ pub struct Row {
     pub centers: Vec<(f64, f64)>,
     pub treble_clef: bool,
     pub whole_heads: Vec<crate::heads::Head>,
+    pub stemmed: Vec<crate::heads::Stemmed>,
+    pub rests: Vec<crate::heads::Rest>,
 }
 #[derive(Serialize)]
 struct Pair {
@@ -273,6 +281,8 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
             centers,
             treble_clef: false,
             whole_heads: vec![],
+            stemmed: vec![],
+            rests: vec![],
         });
     }
     staves.sort_by(|a, b| a.mid.total_cmp(&b.mid));

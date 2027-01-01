@@ -14,6 +14,7 @@ pub struct Event {
     pub alter: i32,
     pub duration: u32,
     pub dotted: bool,
+    pub triplet: bool,
     pub start: u32,
     pub voice: usize,
     pub stem: Option<usize>,
@@ -29,6 +30,7 @@ pub struct State {
     pub fifths: i32,
 }
 pub struct Measure {
+    pub tick_scale: u32,
     pub page: u32,
     pub system: usize,
     pub left: f64,
@@ -238,7 +240,7 @@ fn octave_brackets(page: &Page, rows: &[Staff]) -> Vec<(usize, f64, f64)> {
 
 impl Measure {
     pub fn length(&self) -> u32 {
-        self.meter.0 * 32 / self.meter.1
+        self.meter.0 * 32 * self.tick_scale / self.meter.1
     }
     fn decode(&mut self, page: &Page, glyphs: &[Glyph]) -> Result<()> {
         let beams: Vec<_> = page.curves.iter().filter_map(|p| beam_edge(p)).collect();
@@ -377,6 +379,7 @@ pub fn recognize(
         state.meter = meter(last, &glyphs, left).or(state.meter);
         state.fifths = signature(&rows, &glyphs, left, state.fifths);
         let mut m = Measure {
+            tick_scale: 1,
             page: number,
             system: index,
             left,

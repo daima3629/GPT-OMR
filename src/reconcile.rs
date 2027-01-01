@@ -160,7 +160,7 @@ pub fn run(
         .context("Expected partwise MusicXML")?;
     let mut edits = Vec::new();
     let aligned = align(&raw[start..], layouts, &mut edits)?;
-    let keyed = crate::keys::consensus(&aligned, &mut edits)?;
+    let keyed = crate::keys::consensus(&aligned, layouts, &mut edits)?;
     let clefs = crate::clefs::check(&keyed, layouts, &mut edits)?;
     let timed = crate::pulse::refine(&clefs, meter, &mut edits)?;
     let recovered = crate::recover::restore(&timed, layouts, meter, &mut edits)?;

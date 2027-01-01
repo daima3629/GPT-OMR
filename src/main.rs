@@ -6,6 +6,7 @@ mod heads;
 mod keys;
 mod layout;
 mod musicxml;
+mod native;
 mod pdf;
 mod pulse;
 mod recognition;
@@ -25,11 +26,17 @@ use std::{fs, path::PathBuf};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Read Chaconne scores, analyze JPEG scans or transcribe with local Audiveris"
+    about = "Read Chaconne scores and JPEG scans locally, with optional Audiveris integration"
 )]
 struct Args {
     /// Input PDF, or predicted MusicXML when using --reference.
     input: PathBuf,
+    /// Experimental standalone recognition of fixed-layout SATB + piano JPEG scans.
+    #[arg(long,requires="meter",conflicts_with_all=["audiveris","refine","repair","reference","split_satb"])]
+    native: bool,
+    /// Key signature for --native, from -7 (flats) to 7 (sharps).
+    #[arg(long,requires="native",allow_hyphen_values=true,value_parser=clap::value_parser!(i32).range(-7..=7))]
+    fifths: Option<i32>,
     /// Split the first two vocal parts of a condensed MusicXML draft into SATB.
     #[arg(long, conflicts_with_all=["start","end","out","reference","audiveris","meter","repair","refine"])]
     split_satb: bool,
@@ -67,8 +74,8 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(
-        args.meter.is_none() || args.audiveris.is_some() || args.refine.is_some(),
-        "--meter requires --audiveris or --refine"
+        args.meter.is_none() || args.audiveris.is_some() || args.refine.is_some() || args.native,
+        "--meter requires --audiveris, --native or --refine"
     );
     if args.repair {
         return repair::run(&args.input);
@@ -131,6 +138,14 @@ fn main() -> Result<()> {
             &path,
             serde_json::to_vec_pretty(&json!({"status":"layout-only","pages":scans}))?,
         )?;
+        if args.native {
+            return native::run(
+                &scans,
+                args.meter.unwrap(),
+                args.fifths,
+                &args.out.join(format!("{name}.native.musicxml")),
+            );
+        }
         if let Some(existing) = args.refine {
             return reconcile::run(
                 &existing,
@@ -143,12 +158,13 @@ fn main() -> Result<()> {
             return backend::transcribe(&program, &doc, &scans, &args.out.join(name), args.meter);
         }
         println!(
-            "Scan layout only: {}. To transcribe, add --audiveris <EXECUTABLE>.",
+            "Scan layout only: {}. To transcribe, add --native --meter <TIME> or --audiveris <EXECUTABLE>.",
             path.display()
         );
         return Ok(());
     }
     ensure!(args.refine.is_none(), "--refine requires scanned pages");
+    ensure!(!args.native, "--native requires scanned pages");
     rhythm::connect_ties(&mut measures);
     let notes = measures
         .iter()

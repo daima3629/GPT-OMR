@@ -226,6 +226,186 @@ fn add_voices(
     (added > 0).then_some((insert, patch, added))
 }
 
+// Re-read one damaged stream of vocal notes. Only use an independent,
+// complete optical rhythm with a close pitch match to the original stream.
+fn vocal_line(
+    m: Node,
+    row: &Row,
+    state: &State,
+    bar: (usize, usize),
+) -> Option<crate::reconcile::Edit> {
+    let div = state.divisions?;
+    let (beats, unit) = state.meter?;
+    let expected = div.checked_mul(beats * 4)?;
+    if !expected.is_multiple_of(unit) || m.attribute("implicit") == Some("yes") {
+        return None;
+    }
+    let expected = expected / unit;
+    let nodes: Vec<_> = m.children().filter(Node::is_element).collect();
+    let first = nodes
+        .iter()
+        .position(|n| n.has_tag_name("note") && n.children().any(|p| p.has_tag_name("pitch")))?;
+    let last = nodes
+        .iter()
+        .rposition(|n| n.has_tag_name("note") && n.children().any(|p| p.has_tag_name("pitch")))?;
+    let old = &nodes[first..=last];
+    if old.iter().any(|n| {
+        !n.has_tag_name("note")
+            || n.children()
+                .any(|c| matches!(c.tag_name().name(), "rest" | "grace" | "time-modification"))
+    }) || nodes
+        .iter()
+        .take(last + 1)
+        .any(|n| n.has_tag_name("backup"))
+        || nodes.iter().any(|n| n.has_tag_name("forward"))
+    {
+        return None;
+    }
+    let mut extent = 0u32;
+    let mut rests = 0u32;
+    for n in nodes.iter().filter(|n| n.has_tag_name("note")) {
+        let d = text(*n, "duration")?.parse::<u32>().ok()?;
+        if !n.children().any(|c| c.has_tag_name("chord")) {
+            extent = extent.checked_add(d)?;
+        }
+        if n.children().any(|c| c.has_tag_name("rest")) {
+            rests = rests.checked_add(d)?;
+        }
+    }
+    if extent == expected
+        && !old
+            .iter()
+            .any(|n| n.children().any(|c| c.has_tag_name("chord")))
+    {
+        return None;
+    }
+    let heads: Vec<_> = row
+        .stemmed
+        .iter()
+        .filter(|n| {
+            n.head.x > bar.0 as f64 + row.gap * 0.5 && n.head.x < bar.1 as f64 - row.gap * 0.5
+        })
+        .collect();
+    if heads.len() < 2
+        || heads.len().abs_diff(old.len()) > 2
+        || heads
+            .windows(2)
+            .any(|w| w[1].head.x - w[0].head.x < row.gap)
+    {
+        return None;
+    }
+    if extent == expected
+        && heads.len()
+            <= old
+                .iter()
+                .filter(|n| !n.children().any(|c| c.has_tag_name("chord")))
+                .count()
+    {
+        return None;
+    }
+    let mut xml = String::new();
+    let mut active = std::collections::BTreeMap::new();
+    let mut matched = 0;
+    let mut offset = 0;
+    let last_x = heads.last()?.head.x;
+    for n in heads {
+        let value = if n.open { 16 } else { 8 >> n.beams };
+        let num = div.checked_mul(value * if n.dotted { 3 } else { 2 })?;
+        if !num.is_multiple_of(16) {
+            return None;
+        }
+        let duration = num / 16;
+        rests = rests.checked_add(duration)?;
+        let pitch = state.centers[0]? + n.head.step;
+        let step = crate::recognition::step(pitch);
+        let octave = pitch / 7;
+        let found = old
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(2)
+            .find(|(_, note)| {
+                note.children().any(|p| {
+                    p.has_tag_name("pitch")
+                        && text(p, "step").and_then(|s| s.chars().next()) == Some(step)
+                        && text(p, "octave").and_then(|s| s.parse::<i32>().ok()) == Some(octave)
+                })
+            });
+        let mut extra = String::new();
+        let mut ties = String::new();
+        if let Some((index, &note)) = found {
+            matched += 1;
+            offset = index + 1;
+            for child in note.children().filter(|c| c.has_tag_name("tie")) {
+                ties.push_str(&m.document().input_text()[child.range()]);
+            }
+            for child in note
+                .children()
+                .filter(|c| c.has_tag_name("lyric") || c.has_tag_name("notations"))
+            {
+                extra.push_str(&m.document().input_text()[child.range()]);
+            }
+        }
+        if let Some(a) = n.head.accidental {
+            active.insert(pitch, a);
+        }
+        let alt = active
+            .get(&pitch)
+            .copied()
+            .unwrap_or_else(|| crate::keys::alter(step, state.fifths));
+        let name = match value {
+            16 => "half",
+            8 => "quarter",
+            4 => "eighth",
+            2 => "16th",
+            _ => "32nd",
+        };
+        let dot = if n.dotted { "<dot/>" } else { "" };
+        write!(xml,"<note><pitch><step>{step}</step><alter>{alt}</alter><octave>{octave}</octave></pitch><duration>{duration}</duration>{ties}<voice>1</voice><type>{name}</type>{dot}{extra}</note>").unwrap();
+    }
+    if rests < expected
+        && first <= last
+        && !nodes
+            .iter()
+            .any(|n| n.children().any(|c| c.has_tag_name("rest")))
+    {
+        let tail: Vec<_> = row
+            .rests
+            .iter()
+            .filter(|r| r.x > last_x + row.gap && r.x < bar.1 as f64 - row.gap && !r.dotted)
+            .collect();
+        if let [r] = tail.as_slice()
+            && let Some(duration) = div.checked_mul(r.duration)
+            && duration.is_multiple_of(8)
+            && duration / 8 == expected - rests
+        {
+            let name = match r.duration {
+                4 => "eighth",
+                8 => "quarter",
+                _ => return None,
+            };
+            write!(
+                xml,
+                "<note><rest/><duration>{}</duration><voice>1</voice><type>{name}</type></note>",
+                duration / 8
+            )
+            .unwrap();
+            rests = expected;
+        }
+    }
+    if matched * 2 < old.len() || rests != expected {
+        return None;
+    }
+    let mut end = nodes[last].range().end;
+    if let Some(n) = nodes.get(last + 1).filter(|n| n.has_tag_name("backup")) {
+        if nodes[last + 2..].iter().any(|n| !n.has_tag_name("barline")) {
+            return None;
+        }
+        end = n.range().end;
+    }
+    Some((nodes[first].range().start..end, xml))
+}
+
 pub fn restore(
     xml: &str,
     layouts: &[Layout],
@@ -280,6 +460,16 @@ pub fn restore(
                 let left = if j == 0 { 0 } else { system.bar_ends[j - 1] };
                 let from = system.first_staff - 1 + offset;
                 let rows = &page.staves[from..from + counts[part_idx]];
+                if total == 6
+                    && parts.len() == 5
+                    && part_idx < 4
+                    && rows.len() == 1
+                    && let Some(edit) = vocal_line(m, &rows[0], &state, (left, system.bar_ends[j]))
+                {
+                    edits.push(edit);
+                    log.push(json!({"action":"vocal rhythm and pitches from scan","measure":measure,"part_index":part_idx+1,"page":page.page,"check":"lyrics, phrasing and accidentals"}));
+                    continue;
+                }
                 if let Some((pos, patch, count)) =
                     add_voices(m, rows, &state, (left, system.bar_ends[j]), &mut edits)
                 {

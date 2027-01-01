@@ -54,11 +54,16 @@ fn insert(m: Node, key: i32) -> Option<Edit> {
     if first.has_tag_name("attributes") {
         let pos = first
             .children()
-            .find(|c| {
-                c.is_element() && !matches!(c.tag_name().name(), "footnote" | "level" | "divisions")
-            })?
-            .range()
-            .start;
+            .rfind(|c| {
+                c.is_element() && matches!(c.tag_name().name(), "footnote" | "level" | "divisions")
+            })
+            .map(|c| c.range().end)
+            .or_else(|| {
+                first
+                    .children()
+                    .find(Node::is_element)
+                    .map(|c| c.range().start)
+            })?;
         Some((pos..pos, xml))
     } else {
         let pos = first.range().start;
@@ -66,7 +71,11 @@ fn insert(m: Node, key: i32) -> Option<Edit> {
     }
 }
 
-pub fn consensus(xml: &str, log: &mut Vec<Value>) -> Result<String> {
+pub fn consensus(
+    xml: &str,
+    layouts: &[crate::scan::Layout],
+    log: &mut Vec<Value>,
+) -> Result<String> {
     let doc = Document::parse(xml)?;
     let parts: Vec<Vec<_>> = doc
         .root_element()
@@ -96,6 +105,26 @@ pub fn consensus(xml: &str, log: &mut Vec<Value>) -> Result<String> {
         })
         .collect();
     let count = sizes.iter().sum::<usize>();
+    let systems: Vec<_> = layouts.iter().flat_map(|p| &p.systems).collect();
+    let mut signatures = vec![];
+    if sizes == [1, 1, 1, 1, 2]
+        && let Some(p) = doc
+            .root_element()
+            .children()
+            .find(|p| p.has_tag_name("part"))
+    {
+        let measures = crate::reconcile::groups(p);
+        if measures.len() == systems.len() {
+            for (s, g) in systems.iter().zip(measures) {
+                if s.signatures.len() == g.len() {
+                    signatures.extend_from_slice(&s.signatures);
+                } else {
+                    signatures.extend(vec![None; g.len()]);
+                }
+            }
+        }
+    }
+    let mut optical = None;
     let mut changes = vec![];
     let mut raw = vec![[0; 2]; parts.len()];
     let mut written = raw.clone();
@@ -129,16 +158,31 @@ pub fn consensus(xml: &str, log: &mut Vec<Value>) -> Result<String> {
                 keys[i].push((f, v));
             }
         }
-        let Some(target) = (-7..=7).find(|&v| {
-            let votes: usize = raw
-                .iter()
-                .zip(&sizes)
-                .map(|(k, &n)| k[..n].iter().filter(|&&x| x == v).count())
-                .sum();
-            votes * 4 >= 3 * count
-                || raw.iter().filter(|k| **k == [v, v]).count() * 4 >= 3 * parts.len()
-                || (votes * 2 > count
-                    && written.iter().filter(|k| **k == [v, v]).count() * 4 >= parts.len() * 3)
+        if keys.iter().any(|k| !k.is_empty()) {
+            optical = None;
+        }
+        // A mid-system change may be missed on all staves. Require the
+        // same reading again at the next written signature before retuning.
+        if let Some(&Some(value)) = signatures.get(mi)
+            && (raw.iter().any(|v| *v != raw[0])
+                || (mi > 0
+                    && value.abs() >= 3
+                    && signatures[mi + 1..].iter().flatten().next() == Some(&value)))
+        {
+            optical = Some(value);
+        }
+        let Some(target) = optical.or_else(|| {
+            (-7..=7).find(|&v| {
+                let votes: usize = raw
+                    .iter()
+                    .zip(&sizes)
+                    .map(|(k, &n)| k[..n].iter().filter(|&&x| x == v).count())
+                    .sum();
+                votes * 4 >= 3 * count
+                    || raw.iter().filter(|k| **k == [v, v]).count() * 4 >= 3 * parts.len()
+                    || (votes * 2 > count
+                        && written.iter().filter(|k| **k == [v, v]).count() * 4 >= parts.len() * 3)
+            })
         }) else {
             continue;
         };
@@ -196,6 +240,14 @@ pub fn consensus(xml: &str, log: &mut Vec<Value>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn append_key_after_divisions() {
+        let xml = "<measure><attributes><divisions>24</divisions></attributes></measure>";
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let edit = super::insert(doc.root_element(), -3).unwrap();
+        let result = super::replace(xml, vec![edit]).unwrap();
+        assert!(result.contains("</divisions><key><fifths>-3</fifths></key></attributes>"));
+    }
+    #[test]
     fn preserve_explicit_and_tied_notes() {
         let note = |extra: &str| {
             format!(
@@ -209,12 +261,12 @@ mod tests {
             note(r#"<tie type="stop"/>"#),
             note("<accidental>flat</accidental>")
         );
-        let result = super::consensus(&xml, &mut vec![]).unwrap();
+        let result = super::consensus(&xml, &[], &mut vec![]).unwrap();
         assert_eq!(result.matches("<alter>").count(), 2);
         assert!(result.contains("<fifths>0</fifths>"));
         let transposed = xml.replace("<attributes>", "<attributes><transpose/>");
         assert_eq!(
-            super::consensus(&transposed, &mut vec![]).unwrap(),
+            super::consensus(&transposed, &[], &mut vec![]).unwrap(),
             transposed
         );
     }
