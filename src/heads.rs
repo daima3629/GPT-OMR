@@ -101,7 +101,7 @@ impl Raster<'_> {
     // A hollow diamond has two thin and two thick diagonals. Probe the
     // corners, the tilted aperture, and white space beyond its sloping sides.
     fn diamonds(&self, row: &Row, scale: f64) -> Vec<Stemmed> {
-        let track = self.track(row, scale);
+        let track = &row.grid;
         let mut hits = vec![];
         for x in (0..self.width).step_by(2) {
             let (a, b) = track[x / 64];
@@ -183,7 +183,7 @@ impl Raster<'_> {
     // A spoken note has a central downward stem and four diagonal
     // strokes. Sample outside the horizontal staff/ledger line.
     fn crosses(&self, row: &Row, scale: f64) -> Vec<Cross> {
-        let track = self.track(row, scale);
+        let track = &row.grid;
         let mut hits: Vec<(Cross, f64)> = vec![];
         for x in 0..self.width {
             let f = (x % 64) as f64 / 64.;
@@ -458,7 +458,7 @@ impl Raster<'_> {
                 };
                 for (staff, row) in rows.iter().take(4).enumerate() {
                     let g = row.gap * scale;
-                    let bass = staff == 3 || (rows.len() == 4 && staff == 1);
+                    let bass = staff == 3 || (matches!(rows.len(), 2 | 4) && staff == 1);
                     let level = step - if bass { 2 } else { 0 };
                     let mut hits = vec![];
                     for col in lo..hi {
@@ -533,7 +533,11 @@ impl Raster<'_> {
                         .iter()
                         .filter(|z| z.iter().any(|x| (x.abs_diff(v) as f64) < gap * 0.42))
                         .count();
-                    if n >= if j == 0 && !natural { 3 } else { 2 } {
+                    if n >= if j == 0 && !natural && rows.len() > 2 {
+                        3
+                    } else {
+                        2
+                    } {
                         next.push(v);
                     }
                 }
@@ -620,9 +624,83 @@ impl Raster<'_> {
                     y = points.iter().map(|(l, h)| h - l * g).sum::<f64>() / points.len() as f64;
                 }
             }
+            // A curved scan can move the line outside the search band,
+            // or a dense chord can bias one of the five peaks. Fit all
+            // five lines in a shorter window when the first fit is weak.
+            let residual = points
+                .iter()
+                .map(|&(l, h)| (h - y - l * g).abs())
+                .fold(0., f64::max);
+            if (points.len() < 4 || residual > 0.12 * gap)
+                && let Some((center, spacing)) = self.local_grid(x, y, gap)
+            {
+                y = center;
+                g = spacing;
+            }
             knots.push((y, g));
         }
+        // A missed peak can shift a whole window by a line. Recheck
+        // discontinuities against the neighboring windows before sampling
+        // heads, keeping the original grid if the image is ambiguous.
+        let original = knots.clone();
+        for k in 1..n {
+            let center = (original[k - 1].0 + original[k + 1].0) * 0.5;
+            if (center - original[k].0).abs() > 0.24 * gap
+                && let Some((mid, spacing)) = self.local_grid((k * 64) as f64, center, gap)
+                && (mid - center).abs() < (original[k].0 - center).abs()
+            {
+                knots[k] = (mid, spacing);
+            }
+        }
         knots
+    }
+
+    fn local_grid(&self, x: f64, center: f64, gap: f64) -> Option<(f64, f64)> {
+        let radius = (gap * 0.9).ceil() as i32;
+        let mut best = (0., center);
+        let line = |y: f64| (-12..=12).map(|dx| self.ink(x + dx as f64, y)).sum::<f64>();
+        for dy in -radius..=radius {
+            let y = center + dy as f64;
+            let strength = (-2..=2)
+                .map(|l| line(y + l as f64 * gap).min(18.))
+                .sum::<f64>();
+            if strength > best.0 {
+                best = (strength, y);
+            }
+        }
+        if best.0 < 49. {
+            return None;
+        }
+        let mut samples = Vec::new();
+        for l in -2..=2 {
+            let expected = best.1 + l as f64 * gap;
+            let (mut weight, mut sum) = (0., 0.);
+            for dy in -2..=2 {
+                let y = expected + dy as f64;
+                let ink = (line(y) - 7.).max(0.);
+                weight += ink;
+                sum += y * ink;
+            }
+            if weight > 6. {
+                samples.push((l as f64, sum / weight));
+            }
+        }
+        if samples.len() < 4 {
+            return None;
+        }
+        let count = samples.len() as f64;
+        let mean = samples.iter().map(|p| p.0).sum::<f64>() / count;
+        let spacing = samples.iter().map(|&(l, y)| (l - mean) * y).sum::<f64>()
+            / samples
+                .iter()
+                .map(|&(l, _)| (l - mean).powi(2))
+                .sum::<f64>();
+        let mid = samples.iter().map(|&(l, y)| y - l * spacing).sum::<f64>() / count;
+        ((spacing - gap).abs() < 0.1 * gap
+            && samples
+                .iter()
+                .all(|&(l, y)| (mid + l * spacing - y).abs() < 0.14 * gap))
+        .then_some((mid, spacing))
     }
 
     fn whole(&self, x: f64, y: f64, g: f64) -> f64 {
@@ -895,7 +973,7 @@ impl Raster<'_> {
     // straddling line four. The G clef loops above and below the staff.
     fn changes(&self, row: &Row, scale: f64) -> Vec<(f64, char)> {
         let mut found: Vec<(f64, char)> = vec![];
-        let track = self.track(row, scale);
+        let track = &row.grid;
         for i in self.width / 12..self.width {
             let f = (i % 64) as f64 / 64.;
             let (a, b) = track[i / 64];
@@ -1188,7 +1266,7 @@ impl Raster<'_> {
     // The whole rest hangs below the fourth line. Check both sides of
     // the rectangle as well as the white space above and below it.
     fn measure_rests(&self, row: &Row, scale: f64) -> Vec<f64> {
-        let track = self.track(row, scale);
+        let track = &row.grid;
         let mut centers = Vec::new();
         for px in 0..self.width {
             let f = (px % 64) as f64 / 64.;
@@ -1217,7 +1295,7 @@ impl Raster<'_> {
     }
 
     fn rests(&self, row: &Row, scale: f64) -> Vec<Rest> {
-        let track = self.track(row, scale);
+        let track = &row.grid;
         let mut candidates = vec![];
         for x in 0..self.width {
             let f = (x % 64) as f64 / 64.;
@@ -1390,7 +1468,7 @@ impl Raster<'_> {
     }
 
     fn stemmed(&self, row: &Row, scale: f64, lower: i32, upper: i32) -> Vec<Stemmed> {
-        let track = self.track(row, scale);
+        let track = &row.grid;
         let mut candidates = vec![];
         for x in (0..self.width).step_by(2) {
             let fraction = (x % 64) as f64 / 64.;
@@ -1571,8 +1649,104 @@ impl Raster<'_> {
         found
     }
 
+    // Search the trailing space before a barline for reduced notes.
+    // They are kept separate from the metered notehead list.
+    fn small_heads(&self, row: &Row, scale: f64, right: usize) -> Vec<Head> {
+        let g = row.gap * scale;
+        let track = &row.grid;
+        let mut heads = vec![];
+        let end = (right as f64 * scale).min(self.width as f64) as usize;
+        for px in end.saturating_sub((6. * g) as usize)..end {
+            let x = px as f64;
+            if row
+                .stemmed
+                .iter()
+                .any(|h| (h.head.x * scale - x).abs() < 0.75 * g)
+            {
+                continue;
+            }
+            let (a, b) = track[px / 64];
+            let (c, d) = track[px / 64 + 1];
+            let t = (px % 64) as f64 / 64.;
+            let gap = b + t * (d - b);
+            for step in -8..=9 {
+                let mid = a + t * (c - a) - gap * step as f64 * 0.5;
+                if self.ink(x, mid) < 0.5 {
+                    continue;
+                }
+                for dy in [-0.06, 0., 0.06] {
+                    let y = mid + gap * dy;
+                    let small = gap * 0.72;
+                    let (open, score) = self.slanted(x, y, small, 1.);
+                    if open
+                        || score < 0.79
+                        || !(4..=8).any(|u| {
+                            (5..=19)
+                                .filter(|v| {
+                                    self.ink(
+                                        (x + u as f64 * 0.1 * small).round(),
+                                        y - *v as f64 * 0.1 * small,
+                                    ) > 0.28
+                                })
+                                .count()
+                                >= 13
+                        })
+                    {
+                        continue;
+                    }
+                    heads.push(Head {
+                        x: x / scale,
+                        y: y / scale,
+                        step,
+                        score,
+                        whole_dot: false,
+                        diamond: false,
+                        accidental: None,
+                    });
+                }
+            }
+        }
+        heads.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut found = vec![];
+        for h in heads {
+            if !found
+                .iter()
+                .any(|n: &Head| (h.x - n.x).abs() < row.gap * 0.68)
+            {
+                found.push(h);
+            }
+        }
+        found.sort_by(|a, b| a.x.total_cmp(&b.x));
+        // Require two continuous beams with a white channel between them.
+        if found.len() < 2 {
+            return vec![];
+        }
+        let first = found[0];
+        let last = found.last().unwrap();
+        let span = (last.x - first.x) * scale;
+        for h in 18..=42 {
+            for slope in -6..=6 {
+                let hits = (1..20)
+                    .filter(|&i| {
+                        let t = i as f64 / 20.;
+                        let x = first.x * scale + 0.38 * g + t * span;
+                        let y =
+                            first.y * scale - 0.1 * g * h as f64 + 0.05 * span * slope as f64 * t;
+                        self.ink(x, y) > 0.55
+                            && self.ink(x, y + 0.52 * g) > 0.55
+                            && self.ink(x, y + 0.26 * g) < 0.45
+                    })
+                    .count();
+                if hits >= 13 {
+                    return found;
+                }
+            }
+        }
+        vec![]
+    }
+
     fn heads(&self, row: &Row, scale: f64) -> Vec<Head> {
-        let track = self.track(row, scale);
+        let track = &row.grid;
         let mut matches = vec![];
         let border = (row.gap * scale) as usize;
         for x in (border..self.width.saturating_sub(border)).step_by(2) {
@@ -1756,6 +1930,7 @@ fn discard_duplicate_heads(rows: &mut [Row]) {
     if rows.len() < 2 {
         return;
     }
+    let solo = rows.len() == 2;
     let (high, low) = rows.split_at_mut(rows.len() - 1);
     let upper = high.last_mut().unwrap();
     let lower = &mut low[0];
@@ -1763,7 +1938,8 @@ fn discard_duplicate_heads(rows: &mut [Row]) {
         row.stemmed.iter().any(|a| {
             (a.head.x - n.head.x).abs() < 0.38 * row.gap
                 && (a.head.y - n.head.y).abs() < 0.34 * row.gap
-                && a.head.step.abs() + 2 <= n.head.step.abs()
+                && (a.head.step.abs() + 2 <= n.head.step.abs()
+                    || (solo && a.head.step.abs() <= 9 && n.head.step.abs() >= 8))
                 && a.up == n.up
                 && a.open == n.open
                 && row.stemmed.iter().any(|b| {
@@ -1775,9 +1951,9 @@ fn discard_duplicate_heads(rows: &mut [Row]) {
                 })
         })
     };
-    upper
-        .stemmed
-        .retain(|n| n.head.step > -9 || n.up || !supported(lower, n));
+    upper.stemmed.retain(|n| {
+        (n.head.step > -9 || n.up) && !(solo && n.head.step <= -8) || !supported(lower, n)
+    });
     lower
         .stemmed
         .retain(|n| n.head.step < 9 || !n.up || !supported(upper, n));
@@ -1792,6 +1968,7 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
     };
     let scale = width as f64 / layout.width as f64;
     for (idx, row) in layout.staves.iter_mut().enumerate() {
+        row.grid = raster.track(row, scale);
         row.treble_clef = raster.treble(row, scale);
         row.whole_heads = raster.heads(row, scale);
         let bottom = layout.systems.iter().any(|s| s.last_staff == idx + 1);
@@ -1834,20 +2011,43 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
         }
     }
     for s in &mut layout.systems {
-        if matches!(s.last_staff + 1 - s.first_staff, 4 | 6 | 8) {
+        if matches!(s.last_staff + 1 - s.first_staff, 2 | 4 | 6 | 8) {
             let rows = &mut layout.staves[s.first_staff - 1..s.last_staff];
             // The curl of a treble clef and the loop of a flat can look
             // like hollow heads. Use the system bar to bound this region.
             if let Some(left) = s.left_bar {
                 for row in rows.iter_mut() {
+                    row.stemmed
+                        .retain(|h| h.head.x > left as f64 + 4.5 * row.gap);
                     row.whole_heads
                         .retain(|h| h.x > left as f64 + 4.5 * row.gap);
                 }
             }
             discard_duplicate_heads(rows);
+            if rows.len() == 2 {
+                // Coincident stems can span an entire grand staff.
+                // Reject only when both ends are supported by noteheads.
+                s.bar_ends.retain(|&x| {
+                    !rows.iter().all(|r| {
+                        r.stemmed.iter().any(|n| {
+                            let distance = (x as f64 - n.head.x) / r.gap;
+                            distance.abs() < 0.95 && n.stem_height > 2.5
+                        })
+                    })
+                });
+            }
+            let top = rows.len() - 2;
+            for &right in &s.bar_ends {
+                let candidates = raster.small_heads(&rows[top], scale, right);
+                if candidates.len() >= 2 {
+                    rows[top].small_heads.extend(candidates);
+                }
+            }
             for k in rows.len() - 2..rows.len() {
                 rows[k].clef_changes = raster.changes(&rows[k], scale);
-                if let Some(is_g) = raster.piano_clef(rows, scale, k) {
+                if rows.len() > 2
+                    && let Some(is_g) = raster.piano_clef(rows, scale, k)
+                {
                     rows[k].treble_clef = is_g;
                 }
             }
@@ -1938,6 +2138,25 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_grid_recovers_offset_with_one_obscured_line() {
+        let mut pixels = vec![255; 160 * 160];
+        for y in [55, 71, 103, 119] {
+            pixels[160 * y + 15..160 * y + 145].fill(0);
+        }
+        for y in 65..115 {
+            pixels[y * 160 + 78..y * 160 + 83].fill(0);
+        }
+        let raster = Raster {
+            data: &pixels,
+            width: 160,
+            height: 160,
+        };
+        let (mid, gap) = raster.local_grid(80., 80., 16.).unwrap();
+        assert!((mid - 87.).abs() < 0.1);
+        assert!((gap - 16.).abs() < 0.1);
+        assert!(raster.local_grid(80., 20., 16.).is_none());
+    }
     #[test]
     fn large_dot_needs_a_clear_margin() {
         let mut pixels = vec![255; 100 * 100];

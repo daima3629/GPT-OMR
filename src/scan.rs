@@ -112,6 +112,23 @@ fn systems(pixels: &[u8], width: usize, rows: &[Row]) -> Vec<System> {
         // A stem or an ink streak between piano staves is not enough:
         // check for aligned barlines on the upper staves, too.
         let staves = &rows[group.first_staff - 1..group.last_staff];
+        if let [upper, lower] = staves {
+            // A long stem can bridge the gap between piano staves. A
+            // barline must also extend to the outer lines of both staves.
+            group.bar_ends.retain(|&x| {
+                [upper, lower].iter().all(|r| {
+                    let start = (r.mid - 1.85 * r.gap).max(0.) as usize;
+                    let end = ((r.mid + 1.85 * r.gap) as usize).min(pixels.len() / width);
+                    let radius = (r.gap * 0.6).ceil() as usize;
+                    (x.saturating_sub(radius)..(x + radius + 1).min(width)).any(|col| {
+                        let hits = (start..end)
+                            .filter(|&y| pixels[y * width + col] < 172)
+                            .count();
+                        hits * 4 >= 3 * (end - start)
+                    })
+                })
+            });
+        }
         if staves.len() >= 4 {
             let upper = &staves[..staves.len() - 2];
             group.bar_ends.retain(|&x| {
@@ -189,6 +206,8 @@ pub struct Row {
     strips: Vec<usize>,
     #[serde(skip)]
     pub centers: Vec<(f64, f64)>,
+    #[serde(skip)]
+    pub grid: Vec<(f64, f64)>,
     pub treble_clef: bool,
     pub clef_changes: Vec<(f64, char)>,
     pub whole_heads: Vec<crate::heads::Head>,
@@ -198,6 +217,8 @@ pub struct Row {
     pub rests: Vec<crate::heads::Rest>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub measure_rests: Vec<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub small_heads: Vec<crate::heads::Head>,
 }
 #[derive(Serialize)]
 struct Pair {
@@ -311,6 +332,7 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
             gap,
             strips,
             centers,
+            grid: vec![],
             treble_clef: false,
             clef_changes: vec![],
             whole_heads: vec![],
@@ -318,6 +340,7 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
             stemmed: vec![],
             rests: vec![],
             measure_rests: vec![],
+            small_heads: vec![],
         });
     }
     staves.sort_by(|a, b| a.mid.total_cmp(&b.mid));
@@ -402,11 +425,31 @@ pub fn inspect(doc: &Document, id: ObjectId, page: u32) -> Result<Layout> {
             && let Ok((high, detail_width)) = decode(bytes, rotation, 2200)
         {
             crate::heads::detect(&mut result, &high, detail_width);
+        } else if result.staves.iter().any(|r| r.gap < 8.) && pixels.len() < 8_000_000 {
+            let enlarged = double_resolution(&pixels, width);
+            crate::heads::detect(&mut result, &enlarged, width * 2);
         } else {
             crate::heads::detect(&mut result, &pixels, width);
         }
     }
     Ok(result)
+}
+
+fn double_resolution(data: &[u8], width: usize) -> Vec<u8> {
+    let mut output = vec![0; data.len() * 4];
+    for (y, row) in data.chunks_exact(width).enumerate() {
+        let next = data.get((y + 1) * width..(y + 2) * width).unwrap_or(row);
+        for x in 0..width {
+            let r = (x + 1).min(width - 1);
+            let (a, b, c, d) = (row[x] as u16, row[r] as u16, next[x] as u16, next[r] as u16);
+            let k = y * width * 4 + 2 * x;
+            output[k] = a as u8;
+            output[k + 1] = ((a + b) / 2) as u8;
+            output[k + 2 * width] = ((a + c) / 2) as u8;
+            output[k + 2 * width + 1] = ((a + b + c + d) / 4) as u8;
+        }
+    }
+    output
 }
 
 fn decode(bytes: &[u8], rotation: i64, target: u16) -> Result<(Vec<u8>, usize)> {

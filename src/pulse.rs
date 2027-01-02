@@ -1,9 +1,11 @@
 //! Match note attacks across staves. Only borrow timing from complete
 //! measures, never pitches, lyrics, or articulation.
 use crate::reconcile::{Edit, replace, text};
+use crate::split::pitch;
 use anyhow::Result;
 use roxmltree::{Document, Node};
 use serde_json::{Value, json};
+use std::fmt::Write;
 
 #[derive(Clone)]
 struct Bar<'a, 'b> {
@@ -144,7 +146,7 @@ fn infer(parts: &[Vec<Bar>], start: usize, end: usize) -> Option<(u32, u32)> {
     }
 }
 
-fn timing(n: Node, source: Node, duration: u32) -> Option<Vec<Edit>> {
+pub(crate) fn timing(n: Node, source: Node, duration: u32) -> Option<Vec<Edit>> {
     let mut edits = vec![];
     let dur = child(n, "duration")?;
     edits.push((dur.range(), format!("<duration>{duration}</duration>")));
@@ -192,15 +194,16 @@ fn timing(n: Node, source: Node, duration: u32) -> Option<Vec<Edit>> {
 // A homophonic choir may have different chord sizes on the two staves.
 // Compare each attack once, but update every member of each changed chord.
 fn chord_groups<'a, 'b>(bar: &Bar<'a, 'b>) -> Option<Vec<Vec<Node<'a, 'b>>>> {
-    if bar
-        .m
-        .children()
+    attacks(bar.m)
+}
+pub(crate) fn attacks<'a, 'b>(m: Node<'a, 'b>) -> Option<Vec<Vec<Node<'a, 'b>>>> {
+    if m.children()
         .any(|n| n.has_tag_name("backup") || n.has_tag_name("forward"))
     {
         return None;
     }
     let mut groups: Vec<Vec<Node>> = vec![];
-    for &n in &bar.notes {
+    for n in m.children().filter(|n| n.has_tag_name("note")) {
         if child(n, "grace").is_some() {
             return None;
         }
@@ -726,6 +729,126 @@ fn independent(bar: &Bar, expected: u32, anchors: &[(f64, u32)], peer: &Bar) -> 
     Some((begin..end, xml))
 }
 
+// A third MusicXML voice may contain fragments of the first two.
+// Reassign only when a full parallel part corroborates the columns,
+// both lines cover the bar exactly and all original notes survive.
+fn joined_lines(bar: &Bar, peer: &Bar, end: u32) -> Option<Edit> {
+    if peer.div != bar.div
+        || extent(bar) != Some(end)
+        || !bar
+            .notes
+            .iter()
+            .any(|&n| text(n, "voice") == Some("3") || child(n, "chord").is_some())
+    {
+        return None;
+    }
+    let anchors = columns(peer, end)?;
+    let mut lines: [Vec<(u32, Node)>; 2] = [vec![], vec![]];
+    let first = bar.notes.first()?.range().start;
+    let last = bar.notes.last()?.range().end;
+    let mut cursor = 0u32;
+    let mut directions = vec![];
+    let mut upper_end = 0;
+    for n in bar.m.children().filter(Node::is_element) {
+        if n.range().start < first || n.range().end > last {
+            if matches!(n.tag_name().name(), "backup" | "forward") {
+                return None;
+            }
+            continue;
+        }
+        match n.tag_name().name() {
+            "backup" => cursor = cursor.checked_sub(ticks(n)?)?,
+            "forward" => cursor = cursor.checked_add(ticks(n)?)?,
+            "direction" if child(n, "offset").is_none() => directions.push((cursor, n)),
+            "note" => {
+                if child(n, "time-modification").is_some() || child(n, "grace").is_some() {
+                    return None;
+                }
+                let v = text(n, "voice")?;
+                let chord = child(n, "chord").is_some();
+                let lane = match (v, chord) {
+                    ("1", false) => 0,
+                    ("2", false) => 1,
+                    ("2", true) if pitch(n) > pitch(lines[1].last()?.1) => 0,
+                    ("3", false) => match text(n, "stem")? {
+                        "up" => 0,
+                        "down" => 1,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let u = x(n)?;
+                let mut votes = anchors
+                    .iter()
+                    .filter(|(v, _)| (u - *v).abs() < 4.)
+                    .map(|&(_, t)| t);
+                let start = match votes.next() {
+                    Some(t) if votes.all(|v| v == t) => t,
+                    None if v == "1" && !chord => cursor,
+                    _ => return None,
+                };
+                lines[lane].push((start, n));
+                if !chord {
+                    cursor = cursor.checked_add(ticks(n)?)?;
+                }
+                if v == "1" {
+                    upper_end = cursor;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if upper_end == 0 || upper_end >= end || lines.iter().any(|l| l.len() < 3) {
+        return None;
+    }
+    let mut xml = String::new();
+    for (k, line) in lines.iter_mut().enumerate() {
+        if k == 1 {
+            write!(xml, "<backup><duration>{end}</duration></backup>").ok()?;
+        }
+        line.sort_by_key(|a| a.0);
+        if line[0].0 != 0 {
+            return None;
+        }
+        for (j, &(start, n)) in line.iter().enumerate() {
+            if k == 1 {
+                for &(_, d) in directions.iter().filter(|(t, _)| *t == start) {
+                    xml.push_str(&d.document().input_text()[d.range()]);
+                }
+                directions.retain(|(t, _)| *t != start);
+            }
+            let span = line.get(j + 1).map_or(end, |n| n.0).checked_sub(start)?;
+            let mut edits = vec![(
+                child(n, "voice")?.range(),
+                format!("<voice>{}</voice>", k + 1),
+            )];
+            if span != ticks(n)? {
+                if ticks(n)? != bar.div
+                    || span.checked_mul(2)? != bar.div
+                    || text(n, "type") != Some("quarter")
+                    || child(n, "dot").is_some()
+                {
+                    return None;
+                }
+                edits.push((
+                    child(n, "duration")?.range(),
+                    format!("<duration>{span}</duration>"),
+                ));
+                edits.push((child(n, "type")?.range(), "<type>eighth</type>".into()));
+            }
+            if let Some(c) = child(n, "chord") {
+                edits.push((c.range(), String::new()));
+            }
+            if let Some(stem) = child(n, "stem") {
+                let dir = if k == 0 { "up" } else { "down" };
+                edits.push((stem.range(), format!("<stem>{dir}</stem>")));
+            }
+            xml.push_str(&crate::split::fragment(n, edits).ok()?);
+        }
+    }
+    directions.is_empty().then_some((first..last, xml))
+}
+
 pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> Result<String> {
     let doc = Document::parse(xml)?;
     let parts: Vec<_> = doc
@@ -780,6 +903,16 @@ pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> R
             let bar = &p[j];
             let num = bar.div * 4 * beats;
             let expected = num / unit;
+            if parts.len() == 3
+                && i < 2
+                && (beats, unit) == (12, 8)
+                && bar.div > 0
+                && let Some(edit) = joined_lines(bar, &parts[1 - i][j], expected)
+            {
+                edits.push(edit);
+                log.push(json!({"action":"rejoin fragmented vocal voices","measure":j+1,"part_index":i+1,"check":"stem assignment, rhythm and lyrics"}));
+                continue;
+            }
             if unit == 8
                 && beats.is_multiple_of(3)
                 && bar.div > 0
@@ -862,6 +995,36 @@ pub fn refine(xml: &str, initial: Option<(u32, u32)>, log: &mut Vec<Value>) -> R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejoin_fragment_only_with_complete_anchors() {
+        let note = |x: u32, v: u32, stem: &str| {
+            format!(
+                r#"<note default-x="{x}"><pitch><step>C</step><octave>4</octave></pitch><duration>3</duration><voice>{v}</voice><type>quarter</type><dot/><stem>{stem}</stem></note>"#
+            )
+        };
+        let part = |s: String| {
+            format!(
+                "<part><measure><attributes><divisions>2</divisions></attributes>{s}</measure></part>"
+            )
+        };
+        let upper = [10, 40, 70].map(|x| note(x, 1, "up")).concat();
+        let lower = [10, 40, 70, 100].map(|x| note(x, 2, "down")).concat();
+        let fragment = format!(
+            "{upper}<backup><duration>9</duration></backup>{lower}<backup><duration>12</duration></backup><forward><duration>9</duration></forward>{}",
+            note(100, 3, "up")
+        );
+        let xml = format!(
+            "<score-partwise>{}{}</score-partwise>",
+            part(fragment),
+            part(lower)
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let bars: Vec<_> = doc.root_element().children().map(super::bars).collect();
+        let edit = super::joined_lines(&bars[0][0], &bars[1][0], 12).unwrap();
+        assert_eq!(edit.1.matches("<voice>1</voice>").count(), 4);
+        assert_eq!(edit.1.matches("<voice>2</voice>").count(), 4);
+        assert!(super::joined_lines(&bars[0][0], &bars[1][0], 15).is_none());
+    }
     #[test]
     fn align_each_member_of_a_chord() {
         let mut target = String::new();

@@ -35,6 +35,9 @@ struct Args {
     /// Experimental standalone recognition of fixed-layout SATB + piano JPEG scans.
     #[arg(long,conflicts_with_all=["audiveris","refine","repair","reference","split_satb"])]
     native: bool,
+    /// Read two-staff piano systems as a single part.
+    #[arg(long, requires = "native")]
+    piano: bool,
     /// Key signature for --native, from -7 (flats) to 7 (sharps).
     #[arg(long,requires="native",allow_hyphen_values=true,value_parser=clap::value_parser!(i32).range(-7..=7))]
     fifths: Option<i32>,
@@ -134,12 +137,26 @@ fn main() -> Result<()> {
     }
     fs::create_dir_all(&args.out)?;
     if !scans.is_empty() {
+        if args.piano {
+            ensure!(
+                scans.iter().all(|p| !p.systems.is_empty()
+                    && p.systems.iter().all(|s| s.last_staff == s.first_staff + 1)),
+                "--piano requires two staves per system"
+            );
+        }
         let path = args.out.join(format!("{name}.layout.json"));
         fs::write(
             &path,
             serde_json::to_vec_pretty(&json!({"status":"layout-only","pages":scans}))?,
         )?;
         if args.native {
+            ensure!(
+                args.piano
+                    || !scans
+                        .iter()
+                        .any(|p| p.systems.iter().any(|s| s.last_staff == s.first_staff + 1)),
+                "For two-staff piano scores use --native --piano"
+            );
             return native::run(
                 &scans,
                 args.meter.or_else(|| scans.first()?.systems.first()?.meters.first().copied().flatten())
@@ -187,6 +204,7 @@ fn main() -> Result<()> {
             "meter":m.meter,"fifths":m.fifths,"staves":staves,"warnings":m.warnings})
         })
         .collect();
+    ensure!(!args.piano, "--piano requires a scanned PDF");
     let summary = json!({"pages":end-args.start+1,"seconds":begin.elapsed().as_secs_f64(),"systems":systems,"measures":measures.len(),"notes":notes,
         "flagged_measures":measures.iter().filter(|m|!m.warnings.is_empty()).count()});
     let path = args.out.join(format!("{name}.draft.musicxml"));

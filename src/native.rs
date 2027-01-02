@@ -696,7 +696,9 @@ fn compound_columns(m: &mut Measure, rows: &[Row]) {
         }
         // A misread flag can make an otherwise complete set of printed
         // rests exceed the meter. Restore only rests on unoccupied columns.
-        let source = &rows[if rows.len() == 4 {
+        let source = &rows[if rows.len() == 2 {
+            row - 4
+        } else if rows.len() == 4 {
             if row < 4 { row / 2 } else { row - 2 }
         } else {
             row
@@ -1415,7 +1417,12 @@ fn apply_ties(measures: &mut [Measure], rows: &[Row]) {
         }
         for &(x, y, _) in &row.tie_candidates {
             for lane in 0..6 {
-                let physical = if rows.len() == 4 {
+                let physical = if rows.len() == 2 {
+                    if lane < 4 {
+                        continue;
+                    }
+                    lane - 4
+                } else if rows.len() == 4 {
                     if lane < 4 { lane / 2 } else { lane - 2 }
                 } else {
                     lane
@@ -1525,14 +1532,19 @@ fn read(
         for (idx, s) in page.systems.iter().enumerate() {
             let paired = page.has_piano_ossia(s);
             ensure!(
-                (matches!(s.last_staff + 1 - s.first_staff, 4 | 6) || paired)
+                (matches!(s.last_staff + 1 - s.first_staff, 2 | 4 | 6) || paired)
                     && !s.bar_ends.is_empty(),
-                "Expected four or six staves and visible barlines on page {}, system {}",
+                "Expected two, four or six staves and visible barlines on page {}, system {}",
                 page.page,
                 idx + 1
             );
             let rows = &page.staves[s.first_staff - 1..s.last_staff];
             let condensed = rows.len() == 4;
+            let piano = rows.len() == 2;
+            ensure!(
+                last_rows.is_none_or(|r: &[Row]| (r.len() == 2) == piano),
+                "Mixed piano and choir systems"
+            );
             let system_start = measures.len();
             let mut left = 0.;
             for (j, &x) in s.bar_ends.iter().enumerate() {
@@ -1581,11 +1593,13 @@ fn read(
                     right,
                     events: vec![],
                     warnings: Default::default(),
-                    rows: (0..6)
+                    rows: (0usize..6)
                         .map(|i| {
                             (
                                 i,
-                                &rows[if !condensed {
+                                &rows[if piano {
+                                    i.saturating_sub(4)
+                                } else if !condensed {
                                     i
                                 } else if i < 4 {
                                     i / 2
@@ -1641,7 +1655,10 @@ fn read(
                         "alternate piano available"
                     });
                 }
-                if condensed {
+                if piano {
+                    lane(&mut m, &rows[0], 4);
+                    lane(&mut m, &rows[1], 5);
+                } else if condensed {
                     for (i, row) in rows[..2].iter().enumerate() {
                         let [upper, lower] = separate(&mut m, row);
                         lane(&mut m, &upper, i * 2);
@@ -1675,11 +1692,21 @@ fn read(
             let (before, after) = measures.split_at_mut(system_start);
             if let (Some(prev), Some(last), Some(first)) =
                 (last_rows, before.last_mut(), after.first_mut())
+                && !piano
             {
                 tie_across_systems(last, first, prev, rows);
             }
             last_rows = Some(rows);
             canceled = s.trailing_cancellation;
+        }
+    }
+    if last_rows.is_some_and(|r| r.len() == 2) {
+        for m in &mut measures {
+            m.rows.drain(..4);
+            for e in &mut m.events {
+                e.row -= 4;
+                e.lane -= 4;
+            }
         }
     }
     let mut timing_measures = 0;

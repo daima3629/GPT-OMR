@@ -23,8 +23,6 @@ jobs:
             platform: macos-universal
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      PACKAGE: gpt-omr-${{ matrix.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,6 +32,11 @@ jobs:
       - run: cargo +stable clippy --all-targets --locked -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable build --release --locked
+      - name: Name archive from the built package version
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          echo "PACKAGE=gpt-omr-v$version-${{ matrix.platform }}" >> "$GITHUB_ENV"
       - name: Assemble and verify both macOS architectures
         if: runner.os == 'macOS'
         run: |
@@ -89,8 +92,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          unzip -t gpt-omr-windows-x86_64.zip
-          tar -tzf gpt-omr-linux-x86_64.tar.gz
-          tar -tzf gpt-omr-macos-universal.tar.gz
-          sha256sum *.zip *.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes *.zip *.tar.gz SHA256SUMS
+          prefix="gpt-omr-$GITHUB_REF_NAME"
+          archives=("$prefix-windows-x86_64.zip" "$prefix-linux-x86_64.tar.gz" "$prefix-macos-universal.tar.gz")
+          unzip -t "${archives[0]}"
+          tar -tzf "${archives[1]}"
+          tar -tzf "${archives[2]}"
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${archives[@]}" SHA256SUMS

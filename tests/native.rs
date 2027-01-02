@@ -4,6 +4,10 @@ use lopdf::{Document, Stream, dictionary};
 use std::{fs, process::Command};
 
 #[test]
+fn piano_has_one_part_and_two_staves() {
+    check(2, 2, 1);
+}
+#[test]
 fn six_staves_one_quarter_each() {
     check(6, 6, 4);
 }
@@ -75,13 +79,17 @@ fn check(staves: usize, notes: usize, flats: usize) {
     doc.save(&input).unwrap();
     let r = Command::new(env!("CARGO_BIN_EXE_gpt-omr"))
         .arg(&input)
+        .args((staves == 2).then_some("--piano"))
         .args(["--native", "--meter", "1/4", "--fifths", "-1", "--out"])
         .arg(tmp.path())
         .output()
         .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let xml = fs::read_to_string(tmp.path().join("notes-p1-1.native.musicxml")).unwrap();
-    assert_eq!(xml.matches("<part id=").count(), 5);
+    assert_eq!(
+        xml.matches("<part id=").count(),
+        if staves == 2 { 1 } else { 5 }
+    );
     assert_eq!(xml.matches("<type>quarter</type>").count(), notes);
     assert_eq!(xml.matches("<alter>-1</alter>").count(), flats);
     assert_eq!(xml.matches("<pitch>").count(), notes);
