@@ -23,9 +23,9 @@ Experimental offline optical music recognition for SATB choir and piano, written
 | 入力 | 出力 | 制限 |
 | --- | --- | --- |
 | Chaconneフォントの記号と五線の描画情報を含むベクターPDF | `*.draft.musicxml` と `*.draft.json` | 混声4部＋ピアノを想定。分割された声部や8段の合唱も推定します。 |
-| 各ページが1枚のグレースケールまたはRGBのJPEG画像で構成されたスキャンPDF | `*.layout.json` | 五線、組段、小節線、Ossia候補、音符、休符などの位置を推定します。 |
-| 上記のスキャンPDFに `--native` を指定 | `*.native.musicxml` と `*.native.json` | Rust単独で認識します。各組段に合唱2段または4段とピアノ2段がある楽譜向けの試験機能です。 |
-| 上記のスキャンPDFに `--audiveris` を指定 | 下書き `*.draft.musicxml`、補正案 `*.refined.musicxml`、同名のJSON、`*.audiveris.log` | インストール済みのAudiverisを呼び出します。単一の楽曲として出力された場合に対応します。 |
+| 各ページが1枚のJPEG画像（グレースケールまたはRGB）か白黒画像（CCITT Group 4）で構成されたスキャンPDF | `*.layout.json` | 五線、組段、小節線、Ossia候補、音符、休符などの位置を推定します。 |
+| 上記のスキャンPDFに `--native` を指定 | `*.native.musicxml` と `*.native.json` | Rust単独で認識します。合唱2段または4段とピアノ2段の楽譜、または `--piano` を併用した2段のピアノ独奏譜に対応する試験機能です。 |
+| JPEGのスキャンPDFに `--audiveris` を指定 | 下書き `*.draft.musicxml`、補正案 `*.refined.musicxml`、同名のJSON、`*.audiveris.log` | インストール済みのAudiverisを呼び出します。単一の楽曲として出力された場合に対応します。 |
 
 開発初期のため、他のフォント、アウトライン化された記号、異なる記譜ソフトのPDFには対応していません。歌詞、強弱記号、原譜の組版は復元しません。出力は校正用の下書きです。音高・音価・タイ・声部の割り当てを原譜と照合してください。
 
@@ -52,7 +52,7 @@ Linux x64、macOS（Apple Silicon・Intel共通）
 - ページ番号はPDFの先頭を1とし、指定した終了ページも含みます。表紙や異なる形式のページを除いて指定してください。途中から処理すると、前ページの調号や拍子を引き継げません。
 - 既定の出力先は `output/local-omr` です。同名の出力は上書きされるため、手直しした楽譜は別名で保存してください。
 - MusicXMLはMuseScoreなどで開けます。対応するJSONの `measures` に元のページ、段、小節の左右の座標、確認事項（`warnings`）を記録します。警告のない小節にも誤認識が残る場合があります。
-- スキャンの座標は縮小したJPEGの左上を原点とするピクセル値です。`mid` は第3線の高さ、`gap` は線間隔です。`pairs` の番号はページの上から1始まりです。
+- スキャンの座標は解析用画像の左上を原点とするピクセル値です。`mid` は第3線の高さ、`gap` は線間隔です。`pairs` の番号はページの上から1始まりです。
 
 ## Rust単独でスキャンから音符を読み取る（試験機能）
 

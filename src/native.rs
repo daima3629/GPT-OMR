@@ -1333,10 +1333,22 @@ fn separate(m: &mut Measure, source: &Row) -> [Row; 2] {
         lower.stemmed.clear();
         let mut group = notes.as_slice();
         while let Some(first) = group.first() {
-            let count = group
+            let mut count = group
                 .iter()
                 .take_while(|n| n.head.x - first.head.x < 0.6 * gap)
                 .count();
+            if count == 1
+                && let Some(next) = group.get(1)
+                && (next.head.step - first.head.step).abs() == 1
+                && next.open == first.open
+                && next.up == first.up
+                && (0.8..1.45).contains(&((next.head.x - first.head.x) / gap))
+                && (next.displaced
+                    || first.displaced
+                    || (next.stem_height - first.stem_height).abs() < 1.2)
+            {
+                count = 2;
+            }
             let chord = &group[..count];
             if count == 1 {
                 m.warnings.insert("assumed vocal unison");
@@ -1344,12 +1356,22 @@ fn separate(m: &mut Measure, source: &Row) -> [Row; 2] {
             if count > 2 {
                 m.warnings.insert("more than two vocal pitches");
             }
-            upper
-                .stemmed
-                .push(*chord.iter().max_by_key(|n| n.head.step).unwrap());
-            lower
-                .stemmed
-                .push(*chord.iter().min_by_key(|n| n.head.step).unwrap());
+            let mut high = *chord.iter().max_by_key(|n| n.head.step).unwrap();
+            let mut low = *chord.iter().min_by_key(|n| n.head.step).unwrap();
+            if count == 2
+                && high.up == low.up
+                && high.open == low.open
+                && high.beams.abs_diff(low.beams) == 1
+                && !high.dotted
+                && !low.dotted
+            {
+                // Only one end of a shared stem may show its flag.
+                let beams = high.beams.max(low.beams);
+                high.beams = beams;
+                low.beams = beams;
+            }
+            upper.stemmed.push(high);
+            lower.stemmed.push(low);
             group = &group[count..];
         }
     }
@@ -1556,8 +1578,14 @@ fn read(
                 {
                     current = time;
                 }
+                let observed = s.signatures.get(j).copied().flatten();
+                // An explicit key is more reliable than a single new
+                // estimate at a system boundary on a two-staff score.
+                let uncertain_key =
+                    piano && j == 0 && initial.is_some() && observed.is_some_and(|v| v != fifths);
                 if (initial.is_none() || !measures.is_empty())
-                    && let Some(&Some(v)) = s.signatures.get(j)
+                    && !uncertain_key
+                    && let Some(v) = observed
                 {
                     fifths = v;
                 }
@@ -1628,6 +1656,9 @@ fn read(
                         })
                         .collect(),
                 };
+                if uncertain_key {
+                    m.warnings.insert("check key signature at system start");
+                }
                 for (i, row) in rows[rows.len() - 2..].iter().enumerate() {
                     let staff = &mut m.rows[4 + i];
                     let first = row

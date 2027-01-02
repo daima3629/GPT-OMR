@@ -27,12 +27,12 @@ use std::{fs, path::PathBuf};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Read Chaconne scores and JPEG scans locally, with optional Audiveris integration"
+    about = "Read Chaconne scores and JPEG or CCITT Group 4 scans locally"
 )]
 struct Args {
     /// Input PDF, or predicted MusicXML when using --reference.
     input: PathBuf,
-    /// Experimental standalone recognition of fixed-layout SATB + piano JPEG scans.
+    /// Experimental standalone recognition of SATB + piano scans or two-staff piano scores.
     #[arg(long,conflicts_with_all=["audiveris","refine","repair","reference","split_satb"])]
     native: bool,
     /// Read two-staff piano systems as a single part.

@@ -1232,6 +1232,26 @@ impl Raster<'_> {
     fn dot(&self, x: f64, y: f64, g: f64, step: i32) -> bool {
         self.dot_size(x, y, g, step, true)
     }
+    fn engraved_dot(&self, n: &Stemmed, gap: f64, scale: f64) -> bool {
+        let g = gap * scale;
+        let x = n.head.x * scale;
+        let y = n.head.y * scale;
+        let offset = if n.head.step % 2 == 0 { 0.5 } else { 0. };
+        [offset, -offset].into_iter().any(|dy| {
+            (9..=17).any(|i| {
+                let cx = x + g * i as f64 / 10.;
+                let cy = y + dy * g;
+                let ink = |a: f64, b: f64| self.ink(cx + a * g, cy + b * g);
+                ink(0., 0.) > 0.75
+                    && [-1., 1.].into_iter().all(|s| {
+                        ink(s * 0.09, 0.) > 0.65
+                            && ink(0., s * 0.09) > 0.65
+                            && ink(s * 0.36, 0.) < 0.3
+                            && ink(0., s * 0.33) < 0.4
+                    })
+            })
+        })
+    }
     fn dot_size(&self, x: f64, y: f64, g: f64, step: i32, large: bool) -> bool {
         let cy = if step % 2 == 0 { y - 0.5 * g } else { y };
         [-0.08, 0., 0.08].into_iter().any(|offset| {
@@ -1649,6 +1669,47 @@ impl Raster<'_> {
         found
     }
 
+    // Check long sloping beams between stems. A single vertical sample
+    // can count a staff line, fingering or ledger line as another beam.
+    fn beam_count_between(&self, a: Stemmed, b: Stemmed, gap: f64, scale: f64) -> Option<u32> {
+        let sign = if a.up { 1. } else { -1. };
+        let span = (b.head.x - a.head.x) / gap;
+        if a.up != b.up
+            || a.open
+            || b.open
+            || !(1.7..=4.8).contains(&span)
+            || a.stem_height < 2.4
+            || b.stem_height < 2.4
+        {
+            return None;
+        }
+        let y = |n: Stemmed| n.head.y - sign * gap * n.stem_height;
+        if (y(b) - y(a)).abs() > 0.6 * span * gap {
+            return None;
+        }
+        let ink = |t: f64, offset: f64| {
+            self.ink(
+                (a.head.x + (b.head.x - a.head.x) * t + sign * gap * 0.55) * scale,
+                (y(a) + (y(b) - y(a)) * t + sign * offset * gap) * scale,
+            )
+        };
+        let strength = |v: f64| (2..=8).filter(|&i| ink(i as f64 * 0.1, v) > 0.55).count();
+        let center = [0.15, 0.25, 0.35, 0.45, 0.55]
+            .into_iter()
+            .filter(|&v| strength(v) >= 6)
+            .max_by_key(|&v| strength(v) - strength(v + 0.48).min(strength(v)))?;
+        if strength(center + 0.48) > 3 {
+            return None;
+        }
+        if strength(center + 0.8) >= 6 {
+            Some(2)
+        } else if strength(center + 0.8) <= 3 {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
     // Search the trailing space before a barline for reduced notes.
     // They are kept separate from the metered notehead list.
     fn small_heads(&self, row: &Row, scale: f64, right: usize) -> Vec<Head> {
@@ -2025,6 +2086,57 @@ pub fn detect(layout: &mut Layout, data: &[u8], width: usize) {
             }
             discard_duplicate_heads(rows);
             if rows.len() == 2 {
+                for row in rows.iter_mut() {
+                    for n in &mut row.stemmed {
+                        if n.open && !n.dotted && raster.engraved_dot(n, row.gap, scale) {
+                            n.dotted = true;
+                        }
+                    }
+                    let counts: Vec<_> = row
+                        .stemmed
+                        .windows(2)
+                        .map(|p| raster.beam_count_between(p[0], p[1], row.gap, scale))
+                        .collect();
+                    // Six equally spaced eighths can be printed under
+                    // one beam with fingering numbers and ledger lines.
+                    for start in 0..row.stemmed.len().saturating_sub(5) {
+                        let group = &row.stemmed[start..start + 6];
+                        let links = &counts[start..start + 5];
+                        if links.iter().filter(|&&n| n == Some(1)).count() >= 3
+                            && !links.contains(&Some(2))
+                            && group
+                                .iter()
+                                .all(|n| n.up == group[0].up && n.beams > 0 && !n.dotted && !n.open)
+                            && group.windows(2).all(|p| {
+                                (1.8..3.3).contains(&((p[1].head.x - p[0].head.x) / row.gap))
+                            })
+                        {
+                            for n in &mut row.stemmed[start..start + 6] {
+                                n.beams = 1;
+                            }
+                        }
+                    }
+                    let mut i = 0;
+                    while i < counts.len() {
+                        let Some(value) = counts[i] else {
+                            i += 1;
+                            continue;
+                        };
+                        let start = i;
+                        while counts.get(i) == Some(&Some(value)) {
+                            i += 1;
+                        }
+                        if i - start >= 3
+                            && row.stemmed[start..=i]
+                                .iter()
+                                .all(|n| n.beams > 0 && !n.dotted)
+                        {
+                            for n in &mut row.stemmed[start..=i] {
+                                n.beams = value;
+                            }
+                        }
+                    }
+                }
                 // Coincident stems can span an entire grand staff.
                 // Reject only when both ends are supported by noteheads.
                 s.bar_ends.retain(|&x| {

@@ -1,4 +1,4 @@
-//! Staff layout for scanned pages with one full-page JPEG.
+//! Staff layout for scanned pages with a single full-page image.
 use anyhow::{Context, Result, ensure};
 use jpeg_decoder::{Decoder, PixelFormat};
 use lopdf::{Document, ObjectId};
@@ -371,8 +371,8 @@ fn layout(page: u32, image: &[u8], width: usize) -> Layout {
 }
 
 // Image metadata such as /Height can be an indirect PDF object. Only the
-// encoded stream is needed here. Read dimensions from the JPEG header.
-pub fn jpeg(doc: &Document, id: ObjectId) -> Result<&[u8]> {
+// encoded stream is needed for JPEG. Resolve metadata separately for fax.
+fn image(doc: &Document, id: ObjectId) -> Result<&lopdf::Stream> {
     let (direct, inherited) = doc.get_page_resources(id)?;
     let resources = match direct {
         Some(dict) => dict,
@@ -390,14 +390,18 @@ pub fn jpeg(doc: &Document, id: ObjectId) -> Result<&[u8]> {
         }
         ensure!(
             found.is_none(),
-            "Multiple images on one page. Expected a single full-page JPEG."
+            "Multiple images on one page. Expected one full-page image."
         );
-        found = Some(stream.content.as_slice());
+        found = Some(stream);
     }
-    let bytes = found.context("No scanned image found on page")?;
+    found.context("No scanned image found on page")
+}
+
+pub fn jpeg(doc: &Document, id: ObjectId) -> Result<&[u8]> {
+    let bytes = image(doc, id)?.content.as_slice();
     ensure!(
         bytes.starts_with(&[0xff, 0xd8]),
-        "Unsupported image encoding. Expected a JPEG scan."
+        "Audiveris integration requires a JPEG scan"
     );
     Ok(bytes)
 }
@@ -416,23 +420,157 @@ pub fn inspect(doc: &Document, id: ObjectId, page: u32) -> Result<Layout> {
         dict = dict.get_deref(b"Parent", doc)?.as_dict()?;
     }
     ensure!(rotation % 90 == 0, "Invalid PDF rotation");
-    let bytes = jpeg(doc, id)?;
-    let (pixels, width) = decode(bytes, rotation, 1100)?;
+    let image = image(doc, id)?;
+    let bytes = image.content.as_slice();
+    let fax = if bytes.starts_with(&[0xff, 0xd8]) {
+        None
+    } else {
+        Some(fax_image(doc, image, rotation)?)
+    };
+    let (pixels, width) = if let Some((data, w)) = &fax {
+        downsample(data, *w, 1100)
+    } else {
+        decode(bytes, rotation, 1100)?
+    };
     let mut result = layout(page, &pixels, width);
     result.rotation = rotation;
     if !result.staves.is_empty() {
-        if width >= 1100
+        if let Some((data, w)) = fax {
+            let (high, detail_width) = downsample(&data, w, 2200);
+            crate::heads::detect(&mut result, &high, detail_width);
+        } else if width >= 1100
             && let Ok((high, detail_width)) = decode(bytes, rotation, 2200)
         {
             crate::heads::detect(&mut result, &high, detail_width);
         } else if result.staves.iter().any(|r| r.gap < 8.) && pixels.len() < 8_000_000 {
-            let enlarged = double_resolution(&pixels, width);
+            let mut enlarged = double_resolution(&pixels, width);
+            // A low-resolution scan can have gray paper and faint stems.
+            // Stretch its contrast before scoring the interpolated heads.
+            let mut histogram = [0usize; 256];
+            for &p in enlarged.iter().step_by(7) {
+                histogram[p as usize] += 1;
+            }
+            let total = histogram.iter().sum::<usize>();
+            let white = histogram
+                .iter()
+                .scan(0, |count, &n| {
+                    *count += n;
+                    Some(*count)
+                })
+                .position(|n| n * 2 >= total)
+                .unwrap_or(255);
+            if (150..235).contains(&white) {
+                let black = white / 3;
+                for p in &mut enlarged {
+                    *p = (((*p as usize).saturating_sub(black) * 255 / (white - black)).min(255))
+                        as u8;
+                }
+            }
             crate::heads::detect(&mut result, &enlarged, width * 2);
         } else {
             crate::heads::detect(&mut result, &pixels, width);
         }
     }
     Ok(result)
+}
+
+fn fax_image(doc: &Document, image: &lopdf::Stream, rotation: i64) -> Result<(Vec<u8>, usize)> {
+    let dict = &image.dict;
+    ensure!(
+        dict.get_deref(b"Filter", doc)?.as_name()? == b"CCITTFaxDecode",
+        "Expected JPEG or CCITT Group 4 scan"
+    );
+    let params = dict.get_deref(b"DecodeParms", doc)?.as_dict()?;
+    let number = |key: &[u8]| dict.get_deref(key, doc)?.as_i64();
+    let width = u32::try_from(number(b"Width")?)?;
+    let height = u32::try_from(number(b"Height")?)?;
+    ensure!(
+        dict.get_deref(b"ColorSpace", doc)?.as_name()? == b"DeviceGray",
+        "Expected a monochrome scan"
+    );
+    let inverted = if let Ok(value) = dict.get_deref(b"Decode", doc) {
+        let values = value.as_array()?;
+        ensure!(values.len() == 2, "Invalid monochrome decode array");
+        let endpoints = (values[0].as_float()?, values[1].as_float()?);
+        ensure!(
+            matches!(endpoints, (0., 1.) | (1., 0.)),
+            "Unsupported monochrome decode array"
+        );
+        endpoints == (1., 0.)
+    } else {
+        false
+    };
+    ensure!(
+        width >= 16
+            && height >= 16
+            && width <= 20000
+            && height <= 20000
+            && u64::from(width) * u64::from(height) <= 100_000_000,
+        "Unsupported scan dimensions"
+    );
+    ensure!(
+        params.get_deref(b"K", doc)?.as_i64()? < 0
+            && number(b"BitsPerComponent")? == 1
+            && !params
+                .get_deref(b"EncodedByteAlign", doc)
+                .and_then(|a| a.as_bool())
+                .unwrap_or(false)
+            && params
+                .get_deref(b"Columns", doc)
+                .and_then(|a| a.as_i64())
+                .unwrap_or(1728)
+                == i64::from(width),
+        "Unsupported CCITT parameters"
+    );
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    fax::decoder::decode_g4(
+        image.content.iter().copied(),
+        width,
+        Some(height),
+        |transitions| {
+            pixels.extend(fax::decoder::pels(transitions, width).map(|p| match p {
+                fax::Color::Black => 0,
+                fax::Color::White => 255,
+            }));
+        },
+    )
+    .context("Invalid CCITT Group 4 image")?;
+    ensure!(
+        pixels.len() == (width * height) as usize,
+        "Incomplete CCITT image"
+    );
+    if inverted
+        != params
+            .get_deref(b"BlackIs1", doc)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        for p in &mut pixels {
+            *p = 255 - *p;
+        }
+    }
+    Ok(rotate(pixels, width as usize, rotation))
+}
+
+fn downsample(data: &[u8], width: usize, target: usize) -> (Vec<u8>, usize) {
+    let factor = (width / target).max(1);
+    let out_width = width / factor;
+    let mut pixels = Vec::with_capacity(out_width * (data.len() / width / factor));
+    for block in data.chunks_exact(width * factor) {
+        for x in 0..out_width {
+            let sum = block
+                .chunks_exact(width)
+                .map(|line| {
+                    line[x * factor..(x + 1) * factor]
+                        .iter()
+                        .map(|&v| v as u32)
+                        .sum::<u32>()
+                })
+                .sum::<u32>();
+            pixels.push((sum / (factor * factor) as u32) as u8);
+        }
+    }
+    (pixels, out_width)
 }
 
 fn double_resolution(data: &[u8], width: usize) -> Vec<u8> {
@@ -505,6 +643,39 @@ fn rotate(mut pixels: Vec<u8>, width: usize, rotation: i64) -> (Vec<u8>, usize) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fax_group_four_decodes_and_rotates() {
+        use fax::{Color, VecWriter, encoder::Encoder};
+        use lopdf::{Document, Stream, dictionary};
+        let mut encoder = Encoder::new(VecWriter::new());
+        for y in 0..20 {
+            encoder
+                .encode_line(
+                    (0..32).map(|x| {
+                        if y == 3 && (4..12).contains(&x) {
+                            Color::Black
+                        } else {
+                            Color::White
+                        }
+                    }),
+                    32,
+                )
+                .unwrap();
+        }
+        let bytes = encoder.finish().unwrap().finish();
+        let mut doc = Document::new();
+        let width = doc.add_object(32);
+        let image = Stream::new(
+            dictionary! {"Filter"=>"CCITTFaxDecode","Width"=>width,"Height"=>20,"BitsPerComponent"=>1,"ColorSpace"=>"DeviceGray","Decode"=>vec![1.into(),0.into()],
+            "DecodeParms"=>dictionary!{"K"=>-1,"Columns"=>width,"Rows"=>20,"BlackIs1"=>true}},
+            bytes,
+        );
+        let (pixels, w) = super::fax_image(&doc, &image, 90).unwrap();
+        assert_eq!(w, 20);
+        assert_eq!(pixels.iter().filter(|&&p| p == 0).count(), 8);
+        assert_eq!(pixels[4 * w + 16], 0);
+        assert_eq!(pixels[12 * w + 16], 255);
+    }
     #[test]
     fn measure_rest_hangs_from_fourth_line() {
         let mut image = vec![255; 640 * 240];
